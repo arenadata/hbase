@@ -22,10 +22,14 @@ import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_BANDW
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_BANDWIDTH_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DEBUG;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DEBUG_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DESCRIPTION;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DESCRIPTION_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_IGNORECHECKSUM;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_IGNORECHECKSUM_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_KEEP;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_KEEP_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LABEL;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LABEL_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LIST;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_PATH;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_PATH_DESC;
@@ -33,6 +37,8 @@ import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_RECOR
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_RECORD_NUMBER_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SET;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SET_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SHOW_METADATA;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SHOW_METADATA_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_TABLE;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_TABLE_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_WORKERS;
@@ -123,6 +129,21 @@ public class BackupDriver extends AbstractHBaseTool {
       return -1;
     }
 
+    if (
+      type != BackupCommand.CREATE
+        && (this.cmd.hasOption(OPTION_DESCRIPTION) || this.cmd.hasOption(OPTION_LABEL))
+    ) {
+      System.err.println("--description and --label are options of backup create");
+      return -1;
+    }
+    if (
+      this.cmd.hasOption(OPTION_SHOW_METADATA) && type != BackupCommand.DESCRIBE
+        && type != BackupCommand.HISTORY
+    ) {
+      System.err.println("--show-metadata is an option of backup describe and history");
+      return -1;
+    }
+
     // enable debug logging
     if (this.cmd.hasOption(OPTION_DEBUG)) {
       Log4jUtils.setLogLevel("org.apache.hadoop.hbase.backup", "DEBUG");
@@ -148,6 +169,9 @@ public class BackupDriver extends AbstractHBaseTool {
   @Override
   protected void addOptions() {
     // define supported options
+    addOptWithArg(null, OPTION_DESCRIPTION, OPTION_DESCRIPTION_DESC);
+    addOptWithArg(null, OPTION_LABEL, OPTION_LABEL_DESC);
+    addOptNoArg(null, OPTION_SHOW_METADATA, OPTION_SHOW_METADATA_DESC);
     addOptNoArg(OPTION_DEBUG, OPTION_DEBUG_DESC);
     addOptWithArg(OPTION_TABLE, OPTION_TABLE_DESC);
     addOptWithArg(OPTION_BANDWIDTH, OPTION_BANDWIDTH_DESC);

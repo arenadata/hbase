@@ -23,10 +23,14 @@ import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_BANDW
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_BANDWIDTH_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DEBUG;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DEBUG_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DESCRIPTION;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_DESCRIPTION_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_IGNORECHECKSUM;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_IGNORECHECKSUM_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_KEEP;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_KEEP_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LABEL;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LABEL_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_LIST;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_PATH;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_PATH_DESC;
@@ -35,6 +39,8 @@ import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_RECOR
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SET;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SET_BACKUP_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SET_DESC;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SHOW_METADATA;
+import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_SHOW_METADATA_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_TABLE;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_TABLE_DESC;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.OPTION_TABLE_LIST_DESC;
@@ -67,13 +73,17 @@ import org.apache.hadoop.hbase.backup.util.BackupUtils;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
+import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.yetus.audience.InterfaceAudience;
 
 import org.apache.hbase.thirdparty.com.google.common.base.Splitter;
 import org.apache.hbase.thirdparty.com.google.common.collect.Lists;
+import org.apache.hbase.thirdparty.com.google.protobuf.TextFormat;
 import org.apache.hbase.thirdparty.org.apache.commons.cli.CommandLine;
 import org.apache.hbase.thirdparty.org.apache.commons.cli.HelpFormatter;
 import org.apache.hbase.thirdparty.org.apache.commons.cli.Options;
+
+import org.apache.hadoop.hbase.shaded.protobuf.generated.BackupProtos.BackupMetadata;
 
 /**
  * General backup commands, options and usage messages
@@ -108,7 +118,8 @@ public final class BackupCommands {
   public static final String NO_ACTIVE_SESSION_FOUND = "No active backup sessions found.";
 
   public static final String DESCRIBE_CMD_USAGE =
-    "Usage: hbase backup describe <backup_id>\n" + "  backup_id       Backup image id\n";
+    "Usage: hbase backup describe <backup_id> [--show-metadata]\n"
+      + "  backup_id       Backup image id\n";
 
   public static final String HISTORY_CMD_USAGE = "Usage: hbase backup history [options]";
 
@@ -136,6 +147,13 @@ public final class BackupCommands {
         conf = HBaseConfiguration.create();
       }
       setConf(conf);
+    }
+
+    protected void printDescription(BackupInfo info) {
+      System.out.println(info.getShortDescription());
+      if (cmdline.hasOption(OPTION_SHOW_METADATA) && info.getMetadata() != null) {
+        System.out.println("Metadata: " + TextFormat.shortDebugString(info.getMetadata()));
+      }
     }
 
     public void execute() throws IOException {
@@ -316,6 +334,8 @@ public final class BackupCommands {
         printUsage();
         throw new IOException(INCORRECT_USAGE);
       }
+      BackupMetadata metadata = readCreateMetadata(cmdline);
+      BackupMetadataWriter.validate(getConf(), metadata);
       // Creates connection
       super.execute();
       // Check backup set
@@ -349,13 +369,37 @@ public final class BackupCommands {
             tables != null ? Lists.newArrayList(BackupUtils.parseTableNames(tables)) : null)
           .withTargetRootDir(targetBackupDir).withTotalTasks(workers)
           .withBandwidthPerTasks(bandwidth).withNoChecksumVerify(ignoreChecksum)
-          .withBackupSetName(setName).build();
+          .withBackupSetName(setName).withMetadata(metadata).build();
         String backupId = admin.backupTables(request);
         System.out.println("Backup session " + backupId + " finished. Status: SUCCESS");
       } catch (IOException e) {
         System.out.println("Backup session finished. Status: FAILURE");
         throw e;
       }
+    }
+
+    static BackupMetadata readCreateMetadata(CommandLine line) throws IOException {
+      BackupMetadata.Builder metadata = BackupMetadata.newBuilder().setSource("CLI")
+        .setCreatedBy(UserGroupInformation.getCurrentUser().getUserName());
+      if (line.hasOption(OPTION_DESCRIPTION)) {
+        metadata.setDescription(line.getOptionValue(OPTION_DESCRIPTION));
+      }
+      String[] labels = line.getOptionValues(OPTION_LABEL);
+      if (labels != null) {
+        for (String label : labels) {
+          int boundary = label.indexOf('=');
+          if (boundary < 1) {
+            throw new IOException("Expected --label key=value");
+          }
+          String key = label.substring(0, boundary);
+          if (metadata.containsLabels(key)) {
+            throw new IOException("Duplicate backup label key: " + key);
+          }
+          metadata.putLabels(key, label.substring(boundary + 1));
+        }
+      }
+      BackupRequest.validateAnnotations(metadata.getDescription(), metadata.getLabelsMap());
+      return metadata.build();
     }
 
     private boolean isRootFolder(String targetBackupDir) {
@@ -396,6 +440,8 @@ public final class BackupCommands {
     protected void printUsage() {
       System.out.println(CREATE_CMD_USAGE);
       Options options = new Options();
+      options.addOption(null, OPTION_DESCRIPTION, true, OPTION_DESCRIPTION_DESC);
+      options.addOption(null, OPTION_LABEL, true, OPTION_LABEL_DESC);
       options.addOption(OPTION_WORKERS, true, OPTION_WORKERS_DESC);
       options.addOption(OPTION_BANDWIDTH, true, OPTION_BANDWIDTH_DESC);
       options.addOption(OPTION_SET, true, OPTION_SET_BACKUP_DESC);
@@ -492,7 +538,7 @@ public final class BackupCommands {
           printUsage();
           throw new IOException(INCORRECT_USAGE);
         }
-        System.out.println(info.getShortDescription());
+        printDescription(info);
       }
     }
 
@@ -893,7 +939,7 @@ public final class BackupCommands {
           BackupUtils.getHistory(getConf(), n, backupRootPath, tableNameFilter, tableSetFilter);
       }
       for (BackupInfo info : history) {
-        System.out.println(info.getShortDescription());
+        printDescription(info);
       }
     }
 
@@ -953,6 +999,7 @@ public final class BackupCommands {
     protected void printUsage() {
       System.out.println(HISTORY_CMD_USAGE);
       Options options = new Options();
+      options.addOption(null, OPTION_SHOW_METADATA, false, OPTION_SHOW_METADATA_DESC);
       options.addOption(OPTION_RECORD_NUMBER, true, OPTION_RECORD_NUMBER_DESC);
       options.addOption(OPTION_PATH, true, OPTION_PATH_DESC);
       options.addOption(OPTION_TABLE, true, OPTION_TABLE_DESC);
