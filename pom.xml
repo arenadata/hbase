@@ -38,7 +38,7 @@
   </parent>
   <groupId>org.apache.hbase</groupId>
   <artifactId>hbase</artifactId>
-  <version>2.6.5.3-4.5.0-1</version>
+  <version>2.6.5.4-4.6.0-0-SNAPSHOT</version>
   <packaging>pom</packaging>
   <name>Apache HBase</name>
   <description>Apache HBase is the Hadoop database. Use it when you need
@@ -534,7 +534,7 @@
     </repository>
   </repositories>
   <properties>
-    <revision>2.6.5.3-4.5.0-1</revision>
+    <revision>2.6.5.4-4.6.0-0-SNAPSHOT</revision>
     <!-- override on command line to have generated LICENSE files include
          diagnostic info for verifying notice requirements -->
     <license.debug.print.included>false</license.debug.print.included>
@@ -559,7 +559,7 @@
     <java.min.version>${compileSource}</java.min.version>
     <!-- Dependencies -->
     <hadoop-two.version>2.10.2</hadoop-two.version>
-    <hadoop-three.version>3.4.3.3-4.5.0-1</hadoop-three.version>
+    <hadoop-three.version>3.4.3.4-4.6.0-0-SNAPSHOT</hadoop-three.version>
     <!-- These must be defined here for downstream build tools that don't look at profiles.
          They ought to match the values found in our default hadoop profile, which is
          currently "hadoop-2.0". See HBASE-15925 for more info. -->
@@ -604,9 +604,9 @@
     <jaxb-api.version>2.3.1</jaxb-api.version>
     <servlet.api.version>3.1.0</servlet.api.version>
     <wx.rs.api.version>2.1.1</wx.rs.api.version>
-    <tomcat.jasper.version>9.0.110</tomcat.jasper.version>
+    <tomcat.jasper.version>9.0.125</tomcat.jasper.version>
     <jetty.version>9.4.58.1</jetty.version>
-    <jruby.version>9.4.15.0</jruby.version>
+    <jruby.version>9.4.16.1</jruby.version>
     <junit.jupiter.version>5.13.4</junit.jupiter.version>
     <junit.vintage.version>5.13.4</junit.vintage.version>
     <junit.platform.version>1.13.4</junit.platform.version>
@@ -634,7 +634,7 @@
          The libthrift runtime classes are pulled from the hbase-shaded-thrift artifact in
          hbase-thirdparty. -->
     <thrift.version>0.23.0</thrift.version>
-    <zookeeper.version>3.9.5.3-4.5.0-2</zookeeper.version>
+    <zookeeper.version>3.9.5.4-4.6.0-0-SNAPSHOT</zookeeper.version>
     <jline.version>2.11</jline.version>
     <slf4j.version>1.7.33</slf4j.version>
     <clover.version>4.0.3</clover.version>
@@ -647,7 +647,7 @@
     <skyscreamer.version>1.5.1</skyscreamer.version>
     <kerby.version>1.0.1</kerby.version>
     <commons-crypto.version>1.1.0</commons-crypto.version>
-    <curator.version>5.9.0.3-4.5.0-2</curator.version>
+    <curator.version>5.9.0.3-4.5.0-3</curator.version>
     <!-- Plugin Dependencies -->
     <build.helper.maven.version>3.0.0</build.helper.maven.version>
     <buildnumber.maven.version>1.4</buildnumber.maven.version>
@@ -821,6 +821,7 @@
     <vega-lite.version>5.23.0</vega-lite.version>
     <!-- Required for testing LDAP integration -->
     <apacheds.version>2.0.0.AM27</apacheds.version>
+    <mina-core.version>2.2.10</mina-core.version>
     <ldap-api.version>2.1.7</ldap-api.version>
   </properties>
   <!-- Sorted by groups of dependencies then groupId and artifactId -->
@@ -4164,6 +4165,7 @@
       <properties>
         <hadoop.profile>3.0</hadoop.profile>
         <hadoop.version>${hadoop-three.version}</hadoop.version>
+        <kerby.version>2.1.2</kerby.version>
         <!--Use this compat module for now. TODO: Make h3 one if we need one-->
         <compat.module>hbase-hadoop2-compat</compat.module>
         <assembly.file>src/main/assembly/hadoop-three-compat.xml</assembly.file>
@@ -4772,6 +4774,19 @@
                 <artifactId>jline</artifactId>
               </exclusion>
             </exclusions>
+          </dependency>
+          <!-- Keep MiniKdc and the Kerby classes in Hadoop Common on the same release. -->
+          <dependency>
+            <groupId>org.apache.kerby</groupId>
+            <artifactId>kerby-bom</artifactId>
+            <version>${kerby.version}</version>
+            <type>pom</type>
+            <scope>import</scope>
+          </dependency>
+          <dependency>
+            <groupId>org.apache.mina</groupId>
+            <artifactId>mina-core</artifactId>
+            <version>${mina-core.version}</version>
           </dependency>
           <dependency>
             <groupId>org.apache.hadoop</groupId>
