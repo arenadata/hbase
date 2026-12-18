@@ -134,12 +134,13 @@ public class BackupMasterObserver implements MasterCoprocessor, MasterObserver {
       return;
     }
 
-    BackupSystemTable table = new BackupSystemTable(env.getConnection());
-    try {
+    try (BackupSystemTable table = new BackupSystemTable(env.getConnection())) {
       table.startBackupExclusiveOperation();
-      table.disallowFurtherIncrementals(tableName);
-    } finally {
-      table.finishBackupExclusiveOperation();
+      try {
+        table.disallowFurtherIncrementals(tableName);
+      } finally {
+        table.finishBackupExclusiveOperation();
+      }
     }
   }
 }

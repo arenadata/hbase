@@ -26,9 +26,7 @@ import org.apache.yetus.audience.InterfaceStability;
 @InterfaceStability.Evolving
 public class IncrementalBackupsDisallowedException extends HBaseIOException {
   public IncrementalBackupsDisallowedException(BackupRequest request) {
-    super(String.format(
-      "Could not take incremental backup for tables %s because is disallowed,"
-        + " please take a full backup instead",
-      request.getTableList()));
+    super("Incremental backup is disallowed after TRUNCATE. Take a FULL backup of "
+      + request.getTableList() + " at " + request.getTargetRootDir() + " first.");
   }
 }

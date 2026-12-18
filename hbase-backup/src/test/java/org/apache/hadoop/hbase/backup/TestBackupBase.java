@@ -113,9 +113,10 @@ public class TestBackupBase {
     public IncrementalTableBackupClientForTest() {
     }
 
-    public IncrementalTableBackupClientForTest(Connection conn, String backupId,
-      BackupRequest request) throws IOException {
-      super(conn, backupId, request);
+    // File-list tests need only the filesystem, without a backup session or a FULL base.
+    IncrementalTableBackupClientForTest(Configuration conf, FileSystem fs) {
+      this.conf = conf;
+      this.fs = fs;
     }
 
     @BeforeEach
@@ -165,20 +166,12 @@ public class TestBackupBase {
         newTimestamps = ((IncrementalBackupManager) backupManager).getIncrBackupLogFileMap();
         // copy out the table and region info files for each table
         BackupUtils.copyTableRegionInfo(conn, backupInfo, conf);
-        // convert WAL to HFiles and copy them to .tmp under BACKUP_ROOT
-        convertWALsToHFiles();
-        incrementalCopyHFiles(new String[] { getBulkOutputDir().toString() },
-          backupInfo.getBackupRootDir());
+        convertAndCopyWALs();
         failStageIf(Stage.stage_2);
 
         // case INCR_BACKUP_COMPLETE:
         // set overall backup status: complete. Here we make sure to complete the backup.
         // After this checkpoint, even if entering cancel process, will let the backup finished
-        // Set the previousTimestampMap which is before this current log roll to the manifest.
-        Map<TableName, Map<String, Long>> previousTimestampMap =
-          backupManager.readLogTimestampMap();
-        backupInfo.setIncrTimestampMap(previousTimestampMap);
-
         // The table list in backupInfo is good for both full backup and incremental backup.
         // For incremental backup, it contains the incremental backup table set.
         backupManager.writeRegionServerLogTimestamp(backupInfo.getTables(), newTimestamps);

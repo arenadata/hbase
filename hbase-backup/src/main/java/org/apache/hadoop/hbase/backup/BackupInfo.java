@@ -36,6 +36,8 @@ import org.apache.yetus.audience.InterfaceAudience;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.hbase.thirdparty.com.google.protobuf.UnknownFieldSet;
+
 import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.BackupProtos;
 
@@ -183,6 +185,17 @@ public class BackupInfo implements Comparable<BackupInfo> {
   private boolean noChecksumVerify;
 
   private boolean disallowFurtherIncrementals = false;
+
+  private BackupProtos.BackupMetadata metadata;
+  private UnknownFieldSet unknownFields = UnknownFieldSet.getDefaultInstance();
+
+  public BackupProtos.BackupMetadata getMetadata() {
+    return metadata;
+  }
+
+  public void setMetadata(BackupProtos.BackupMetadata metadata) {
+    this.metadata = metadata;
+  }
 
   public BackupInfo() {
     backupTableInfoMap = new HashMap<>();
@@ -425,6 +438,10 @@ public class BackupInfo implements Comparable<BackupInfo> {
 
   public BackupProtos.BackupInfo toProtosBackupInfo() {
     BackupProtos.BackupInfo.Builder builder = BackupProtos.BackupInfo.newBuilder();
+    builder.setUnknownFields(unknownFields);
+    if (metadata != null) {
+      builder.setMetadata(metadata);
+    }
     builder.setBackupId(getBackupId());
     setBackupTableInfoMap(builder);
     setTableSetTimestampMap(builder);
@@ -445,8 +462,34 @@ public class BackupInfo implements Comparable<BackupInfo> {
     builder.setBackupType(BackupProtos.BackupType.valueOf(getType().name()));
     builder.setWorkersNumber(workers);
     builder.setBandwidth(bandwidth);
-    builder.setDisallowFurtherIncrementals(disallowFurtherIncrementals);
+    writeIncrementalRestriction(builder);
     return builder.build();
+  }
+
+  /**
+   * Keep the legacy flag visible to ADH readers during rolling upgrades and rollback.
+   */
+  @SuppressWarnings("deprecation")
+  private void writeIncrementalRestriction(BackupProtos.BackupInfo.Builder builder) {
+    builder.setIncrementalBackupDisallowed(disallowFurtherIncrementals);
+    builder.setDisallowFurtherIncrementals(disallowFurtherIncrementals);
+  }
+
+  /**
+   * A veto in either format prevents restoring pre-TRUNCATE data through a new incremental.
+   */
+  @SuppressWarnings("deprecation")
+  private static boolean incrementalBackupDisallowed(BackupProtos.BackupInfo proto) {
+    boolean legacy = proto.getDisallowFurtherIncrementals();
+    boolean current = proto.getIncrementalBackupDisallowed();
+    if (
+      proto.hasDisallowFurtherIncrementals() && proto.hasIncrementalBackupDisallowed()
+        && legacy != current
+    ) {
+      LOG.warn("Conflicting incremental backup flags for {} (14={}, 1001={}), requiring a FULL",
+        proto.getBackupId(), legacy, current);
+    }
+    return legacy || current;
   }
 
   @Override
@@ -516,6 +559,8 @@ public class BackupInfo implements Comparable<BackupInfo> {
 
   public static BackupInfo fromProto(BackupProtos.BackupInfo proto) {
     BackupInfo context = new BackupInfo();
+    context.unknownFields = proto.getUnknownFields();
+    context.metadata = proto.hasMetadata() ? proto.getMetadata() : null;
     context.setBackupId(proto.getBackupId());
     context.setBackupTableInfoMap(toMap(proto.getBackupTableInfoList()));
     context.setTableSetTimestampMap(getTableSetTimestampMap(proto.getTableSetTimestampMap()));
@@ -541,7 +586,7 @@ public class BackupInfo implements Comparable<BackupInfo> {
     context.setType(BackupType.valueOf(proto.getBackupType().name()));
     context.setWorkers(proto.getWorkersNumber());
     context.setBandwidth(proto.getBandwidth());
-    context.setDisallowFurtherIncrementals(proto.getDisallowFurtherIncrementals());
+    context.setDisallowFurtherIncrementals(incrementalBackupDisallowed(proto));
     return context;
   }
 
