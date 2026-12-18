@@ -64,7 +64,7 @@ public class TestBackupMetadata {
   @TempDir
   java.nio.file.Path temp;
 
-  // Frozen bytes from the 2.6.3-hbasebm-restore1 catalog and BackupManifest writers.
+  // Frozen bytes from the HBase 2.6.3 catalog and BackupManifest writers (10fdc247e56f).
   private static final String LEGACY_FULL_INFO =
     "CgpiYWNrdXBfMTAwEAAaDWZpbGU6L2JhY2t1cHMgASgAOgkKBwoCbnMSAXRAZEhuUABY/////w9g////////////AXAA";
   private static final String LEGACY_INC_INFO =
@@ -159,7 +159,7 @@ public class TestBackupMetadata {
   public void testRetentionAcrossCatalogMutations() throws Exception {
     BackupProtos.BackupMetadata metadata = BackupProtos.BackupMetadata.newBuilder()
       .setBackupSetName("deleted-set").putLabels("owner", "A")
-      .putLabels("__hbasebm_operation_id", "op-1").setUnknownFields(futureField()).build();
+      .putLabels("__example_operation_id", "op-1").setUnknownFields(futureField()).build();
     TableName kept = TableName.valueOf("ns:t");
     TableName removed = TableName.valueOf("ns:u");
     BackupInfo original = new BackupInfo("backup_1", BackupType.FULL,
@@ -181,7 +181,7 @@ public class TestBackupMetadata {
     java.nio.file.Path root = temp;
     BackupProtos.BackupMetadata metadata = BackupProtos.BackupMetadata.newBuilder()
       .setBackupSetName("surviving-set").setDescription("merged backup")
-      .putLabels("__hbasebm_schedule_name", "nightly").setUnknownFields(futureField()).build();
+      .putLabels("__example_schedule_name", "nightly").setUnknownFields(futureField()).build();
     BackupProtos.BackupImage image =
       BackupProtos.BackupImage.parseFrom(Base64.getDecoder().decode(LEGACY_INC_IMAGE)).toBuilder()
         .setMetadata(metadata).setUnknownFields(futureField()).build();
@@ -210,7 +210,7 @@ public class TestBackupMetadata {
     Connection conn = mock(Connection.class);
     when(conn.getConfiguration()).thenReturn(conf);
     BackupProtos.BackupMetadata context = BackupProtos.BackupMetadata.newBuilder()
-      .setCreatedBy("user").setSource("API").putLabels("__hbasebm_operation_id", "operation-1")
+      .setCreatedBy("user").setSource("API").putLabels("__example_operation_id", "operation-1")
       .putLabels("myapp_schedule_id", "schedule-1")
       .putLabels("source_cluster_name", "caller-supplied").build();
     BackupRequest request =
@@ -234,7 +234,7 @@ public class TestBackupMetadata {
     assertEquals("cluster-1", captured.getSourceClusterId());
     assertEquals("server-version", captured.getHbaseVersion());
     assertEquals("original-set", captured.getBackupSetName());
-    assertEquals("operation-1", captured.getLabelsOrThrow("__hbasebm_operation_id"));
+    assertEquals("operation-1", captured.getLabelsOrThrow("__example_operation_id"));
     assertEquals("schedule-1", captured.getLabelsOrThrow("myapp_schedule_id"));
     assertEquals("test-cluster", captured.getLabelsOrThrow("source_cluster_name"));
     assertTrue(captured.hasBackupClientVersion());
@@ -244,7 +244,7 @@ public class TestBackupMetadata {
       BackupMetadataWriter.capture(conn, new BackupRequest.Builder().withMetadata(context).build());
     assertFalse(fallback.hasSourceClusterId());
     assertFalse(fallback.containsLabels("source_cluster_name"));
-    assertEquals("operation-1", fallback.getLabelsOrThrow("__hbasebm_operation_id"));
+    assertEquals("operation-1", fallback.getLabelsOrThrow("__example_operation_id"));
     assertFalse(fallback.hasBackupSetName());
     assertEquals("user", fallback.getCreatedBy());
     BackupInfo ancestor = BackupInfo.fromByteArray(Base64.getDecoder().decode(LEGACY_FULL_INFO));
@@ -261,9 +261,9 @@ public class TestBackupMetadata {
   public void testScheduledBackupRetainsUserAndServiceLabels() throws IOException {
     Configuration conf = new Configuration();
     BackupProtos.BackupMetadata.Builder metadata = BackupProtos.BackupMetadata.newBuilder()
-      .putLabels("__hbasebm_operation_id", "op-1").putLabels("__hbasebm_schedule_id", "schedule-1")
-      .putLabels("__hbasebm_schedule_name", "nightly")
-      .putLabels("__hbasebm_schedule_run_id", "run-1").putLabels("__hbasebm_trigger_type", "CRON");
+      .putLabels("__example_operation_id", "op-1").putLabels("__example_schedule_id", "schedule-1")
+      .putLabels("__example_schedule_name", "nightly")
+      .putLabels("__example_schedule_run_id", "run-1").putLabels("__example_trigger_type", "CRON");
     for (int i = 0; i < 12; i++) {
       metadata.putLabels("label-" + i, "value-" + i);
     }
@@ -298,7 +298,7 @@ public class TestBackupMetadata {
     String longKey = StringUtils.repeat('k', 65);
     String longValue = StringUtils.repeat('v', 257);
     CommandLine cli = new DefaultParser().parse(options,
-      new String[] { "--label", "team=a=b", "--label", "__hbasebm_operation_id=op-1", "--label",
+      new String[] { "--label", "team=a=b", "--label", "__example_operation_id=op-1", "--label",
         "myapp_schedule_id=sched-1", "--label", longKey + "=" + longValue, "--description",
         "snapshot" });
     BackupProtos.BackupMetadata metadata = BackupCommands.CreateCommand.readCreateMetadata(cli);
@@ -306,7 +306,7 @@ public class TestBackupMetadata {
     assertNotNull(metadata.getCreatedBy());
     assertEquals("snapshot", metadata.getDescription());
     BackupRequest javaRequest = new BackupRequest.Builder().withMetadata(BackupProtos.BackupMetadata
-      .newBuilder().putLabels("team", "a=b").putLabels("__hbasebm_operation_id", "op-1")
+      .newBuilder().putLabels("team", "a=b").putLabels("__example_operation_id", "op-1")
       .putLabels("myapp_schedule_id", "sched-1").putLabels(longKey, longValue).build()).build();
     Configuration conf = new Configuration(false);
     conf.setBoolean(BackupRestoreConstants.BACKUP_METADATA_WRITE_ENABLED, true);
