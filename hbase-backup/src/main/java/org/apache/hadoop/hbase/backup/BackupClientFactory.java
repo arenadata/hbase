@@ -18,11 +18,7 @@
 package org.apache.hadoop.hbase.backup;
 
 import java.io.IOException;
-import java.util.List;
-import java.util.Objects;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.hbase.backup.impl.BackupAdminImpl;
-import org.apache.hadoop.hbase.backup.impl.BackupManager;
 import org.apache.hadoop.hbase.backup.impl.FullTableBackupClient;
 import org.apache.hadoop.hbase.backup.impl.IncrementalBackupsDisallowedException;
 import org.apache.hadoop.hbase.backup.impl.IncrementalTableBackupClient;
@@ -51,7 +47,7 @@ public final class BackupClientFactory {
         client.init(conn, backupId, request);
         return client;
       }
-    } catch (Exception e) {
+    } catch (ReflectiveOperationException | RuntimeException e) {
       throw new IOException(e);
     }
 
@@ -60,43 +56,17 @@ public final class BackupClientFactory {
       return new FullTableBackupClient(conn, backupId, request);
     }
 
-    String latestFullBackup = getLatestFullBackupId(conn, request);
-
-    try (BackupAdmin admin = new BackupAdminImpl(conn)) {
-      boolean disallowFurtherIncrementals =
-        admin.getBackupInfo(latestFullBackup).isDisallowFurtherIncrementals();
-
-      if (!disallowFurtherIncrementals) {
-        return new IncrementalTableBackupClient(conn, backupId, request);
-      }
-
+    try {
+      return new IncrementalTableBackupClient(conn, backupId, request);
+    } catch (IncrementalBackupsDisallowedException disallowed) {
       if (request.getFailOnDisallowedIncrementals()) {
-        throw new IncrementalBackupsDisallowedException(request);
+        throw disallowed;
       }
-
-      LOG.info("Incremental backups disallowed for backupId {}, creating a full backup",
-        latestFullBackup);
-      return new FullTableBackupClient(conn, backupId, request);
+      LOG.info("Incremental backup disallowed for {}, taking a FULL backup instead",
+        request.getTableList());
+      BackupRequest full =
+        new BackupRequest.Builder(request).withBackupType(BackupType.FULL).build();
+      return new FullTableBackupClient(conn, backupId, full);
     }
-  }
-
-  private static String getLatestFullBackupId(Connection conn, BackupRequest request)
-    throws IOException {
-    try (BackupManager backupManager = new BackupManager(conn, conn.getConfiguration())) {
-      // Sorted in desc order by time
-      List<BackupInfo> backups = backupManager.getBackupHistory();
-
-      for (BackupInfo info : backups) {
-        if (
-          info.getType() == BackupType.FULL
-            && Objects.equals(info.getBackupRootDir(), request.getTargetRootDir())
-        ) {
-          return info.getBackupId();
-        }
-      }
-    }
-    throw new RuntimeException(
-      "Could not find a valid full backup for incremental request for tables"
-        + request.getTableList());
   }
 }

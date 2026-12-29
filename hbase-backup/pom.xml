@@ -29,6 +29,9 @@
   <artifactId>hbase-backup</artifactId>
   <name>Apache HBase - Backup</name>
   <description>Backup for HBase</description>
+  <properties>
+    <backup.producer.version>${project.version}</backup.producer.version>
+  </properties>
   <dependencies>
     <!-- Intra-project dependencies -->
     <dependency>
@@ -179,6 +182,16 @@
     </dependency>
   </dependencies>
   <build>
+    <resources>
+      <resource>
+        <filtering>false</filtering>
+        <directory>src/main/resources</directory>
+      </resource>
+      <resource>
+        <filtering>true</filtering>
+        <directory>src/main/filtered-resources</directory>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <!--Make it so assembly:single does nothing in here-->

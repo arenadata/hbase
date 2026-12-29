@@ -526,14 +526,17 @@ public final class BackupUtils {
     while (it.hasNext()) {
       LocatedFileStatus lfs = it.next();
 
-      if (!lfs.isDirectory()) {
+      // A merge can stage complete-looking images below .tmp until it publishes the survivor.
+      if (!lfs.isDirectory() || HConstants.HBASE_TEMP_DIRECTORY.equals(lfs.getPath().getName())) {
         continue;
       }
 
       String backupId = lfs.getPath().getName();
       try {
         BackupInfo info = loadBackupInfo(backupRootPath, backupId, fs);
-        infos.add(info);
+        if (info != null) {
+          infos.add(info);
+        }
       } catch (IOException e) {
         LOG.error("Can not load backup info from: " + lfs.getPath(), e);
       }

@@ -19,8 +19,8 @@ package org.apache.hadoop.hbase.backup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -150,94 +150,77 @@ public class TestIncrementalBackupWithBulkLoad extends TestBackupBase {
 
   @Test
   public void testUpdateFileListsRaceCondition() throws Exception {
-    try (BackupSystemTable systemTable = new BackupSystemTable(TEST_UTIL.getConnection())) {
-      // Test the race condition where files are archived during incremental backup
-      FileSystem fs = TEST_UTIL.getTestFileSystem();
+    // Test the race condition where files are archived during incremental backup
+    FileSystem fs = TEST_UTIL.getTestFileSystem();
 
-      String regionName = "region1";
-      String columnFamily = "cf";
-      String filename1 = "hfile1";
-      String filename2 = "hfile2";
+    String regionName = "region1";
+    String columnFamily = "cf";
+    String filename1 = "hfile1";
+    String filename2 = "hfile2";
 
-      Path rootDir = CommonFSUtils.getRootDir(TEST_UTIL.getConfiguration());
-      Path tableDir = CommonFSUtils.getTableDir(rootDir, table1);
-      Path activeFile1 =
-        new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename1);
-      Path activeFile2 =
-        new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename2);
+    Path rootDir = CommonFSUtils.getRootDir(TEST_UTIL.getConfiguration());
+    Path tableDir = CommonFSUtils.getTableDir(rootDir, table1);
+    Path activeFile1 =
+      new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename1);
+    Path activeFile2 =
+      new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename2);
 
-      fs.mkdirs(activeFile1.getParent());
-      fs.create(activeFile1).close();
-      fs.create(activeFile2).close();
+    fs.mkdirs(activeFile1.getParent());
+    fs.create(activeFile1).close();
+    fs.create(activeFile2).close();
 
-      List<String> activeFiles = new ArrayList<>();
-      activeFiles.add(activeFile1.toString());
-      activeFiles.add(activeFile2.toString());
-      List<String> archiveFiles = new ArrayList<>();
+    List<String> activeFiles = new ArrayList<>();
+    activeFiles.add(activeFile1.toString());
+    activeFiles.add(activeFile2.toString());
+    List<String> archiveFiles = new ArrayList<>();
 
-      Path archiveDir = HFileArchiveUtil.getStoreArchivePath(TEST_UTIL.getConfiguration(), table1,
-        regionName, columnFamily);
-      Path archivedFile1 = new Path(archiveDir, filename1);
-      fs.mkdirs(archiveDir);
-      assertTrue(fs.rename(activeFile1, archivedFile1), "File should be moved to archive");
+    Path archiveDir = HFileArchiveUtil.getStoreArchivePath(TEST_UTIL.getConfiguration(), table1,
+      regionName, columnFamily);
+    Path archivedFile1 = new Path(archiveDir, filename1);
+    fs.mkdirs(archiveDir);
+    assertTrue(fs.rename(activeFile1, archivedFile1), "File should be moved to archive");
 
-      TestBackupBase.IncrementalTableBackupClientForTest client =
-        new TestBackupBase.IncrementalTableBackupClientForTest(TEST_UTIL.getConnection(),
-          "test_backup_id",
-          createBackupRequest(BackupType.INCREMENTAL, ImmutableList.of(table1), BACKUP_ROOT_DIR));
+    IncrementalTableBackupClientForTest client =
+      new IncrementalTableBackupClientForTest(TEST_UTIL.getConfiguration(), fs);
 
-      client.updateFileLists(activeFiles, archiveFiles);
+    client.updateFileLists(activeFiles, archiveFiles);
 
-      assertEquals(1, activeFiles.size(), "Only one file should remain in active files");
-      assertEquals(activeFile2.toString(), activeFiles.get(0),
-        "File2 should still be in active files");
-      assertEquals(1, archiveFiles.size(), "One file should be added to archive files");
-      assertEquals(archivedFile1.toString(), archiveFiles.get(0),
-        "Archived file should have correct path");
-      systemTable.finishBackupExclusiveOperation();
-    }
-
+    assertEquals(1, activeFiles.size(), "Only one file should remain in active files");
+    assertEquals(activeFile2.toString(), activeFiles.get(0),
+      "File2 should still be in active files");
+    assertEquals(1, archiveFiles.size(), "One file should be added to archive files");
+    assertEquals(archivedFile1.toString(), archiveFiles.get(0),
+      "Archived file should have correct path");
   }
 
   @Test
   public void testUpdateFileListsMissingArchivedFile() throws Exception {
-    try (BackupSystemTable systemTable = new BackupSystemTable(TEST_UTIL.getConnection())) {
-      // Test that IOException is thrown when file doesn't exist in archive location
-      FileSystem fs = TEST_UTIL.getTestFileSystem();
+    // Test that IOException is thrown when file doesn't exist in archive location
+    FileSystem fs = TEST_UTIL.getTestFileSystem();
 
-      String regionName = "region2";
-      String columnFamily = "cf";
-      String filename = "missing_file";
+    String regionName = "region2";
+    String columnFamily = "cf";
+    String filename = "missing_file";
 
-      Path rootDir = CommonFSUtils.getRootDir(TEST_UTIL.getConfiguration());
-      Path tableDir = CommonFSUtils.getTableDir(rootDir, table1);
-      Path activeFile =
-        new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename);
+    Path rootDir = CommonFSUtils.getRootDir(TEST_UTIL.getConfiguration());
+    Path tableDir = CommonFSUtils.getTableDir(rootDir, table1);
+    Path activeFile =
+      new Path(tableDir, regionName + Path.SEPARATOR + columnFamily + Path.SEPARATOR + filename);
 
-      fs.mkdirs(activeFile.getParent());
-      fs.create(activeFile).close();
+    fs.mkdirs(activeFile.getParent());
+    fs.create(activeFile).close();
 
-      List<String> activeFiles = new ArrayList<>();
-      activeFiles.add(activeFile.toString());
-      List<String> archiveFiles = new ArrayList<>();
+    List<String> activeFiles = new ArrayList<>();
+    activeFiles.add(activeFile.toString());
+    List<String> archiveFiles = new ArrayList<>();
 
-      // Delete the file but don't create it in archive location
-      fs.delete(activeFile, false);
+    // Delete the file but don't create it in archive location
+    fs.delete(activeFile, false);
 
-      TestBackupBase.IncrementalTableBackupClientForTest client =
-        new TestBackupBase.IncrementalTableBackupClientForTest(TEST_UTIL.getConnection(),
-          "test_backup_id",
-          createBackupRequest(BackupType.INCREMENTAL, ImmutableList.of(table1), BACKUP_ROOT_DIR));
+    IncrementalTableBackupClientForTest client =
+      new IncrementalTableBackupClientForTest(TEST_UTIL.getConfiguration(), fs);
 
-      // This should throw IOException since file doesn't exist in archive
-      try {
-        client.updateFileLists(activeFiles, archiveFiles);
-        fail("Expected IOException to be thrown");
-      } catch (IOException e) {
-        // Expected
-      }
-      systemTable.finishBackupExclusiveOperation();
-    }
+    assertThrows(IOException.class, () -> client.updateFileLists(activeFiles, archiveFiles));
   }
 
   private void performBulkLoad(String keyPrefix) throws IOException {

@@ -18,7 +18,10 @@
 package org.apache.hadoop.hbase.backup.mapreduce;
 
 import java.io.IOException;
+import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.backup.RestoreJob;
@@ -40,10 +43,17 @@ public class MapReduceRestoreToOriginalSplitsJob implements RestoreJob {
     conf.setBoolean(BulkLoadHFiles.ALWAYS_COPY_FILES, true);
 
     for (int i = 0; i < fromTables.length; ++i) {
-      Path bulkOutputPath = BackupUtils.getBulkOutputDir(restoreRootDir,
+      Path bulkOutputRoot = BackupUtils.getBulkOutputDir(restoreRootDir,
         BackupUtils.getFileNameCompatibleString(toTables[i]), getConf());
 
       for (Path dirPath : dirPaths) {
+        // DistCp adds the source directory name when the target already exists. Each region
+        // therefore needs a fresh destination, even when the clock returns the same timestamp.
+        Path bulkOutputPath = new Path(bulkOutputRoot, UUID.randomUUID().toString());
+        FileSystem outputFs = bulkOutputPath.getFileSystem(conf);
+        if (outputFs.exists(bulkOutputPath)) {
+          throw new IOException("Restore copy destination already exists: " + bulkOutputPath);
+        }
         String[] args = new String[] { dirPath.toString(), bulkOutputPath.toString() };
 
         try {
@@ -57,7 +67,8 @@ public class MapReduceRestoreToOriginalSplitsJob implements RestoreJob {
           throw new IOException(e);
         }
 
-        BulkLoadHFiles loader = BackupUtils.createLoader(conf);
+        validateBulkLoadLayout(outputFs, bulkOutputPath);
+        BulkLoadHFiles loader = createLoader(conf);
         loader.bulkLoad(toTables[i], bulkOutputPath);
       }
     }
@@ -73,12 +84,36 @@ public class MapReduceRestoreToOriginalSplitsJob implements RestoreJob {
     return conf;
   }
 
-  private static DistCp getDistCp(Configuration conf, boolean fullBackupRestore) throws Exception {
+  Tool getDistCp(Configuration conf, boolean fullBackupRestore) throws Exception {
     if (fullBackupRestore) {
       return new DistCp(conf, null);
     }
 
     return new IncrementalBackupDistCp(conf);
+  }
+
+  BulkLoadHFiles createLoader(Configuration conf) {
+    return BackupUtils.createLoader(conf);
+  }
+
+  private static void validateBulkLoadLayout(FileSystem fs, Path bulkOutputPath)
+    throws IOException {
+    for (FileStatus family : fs.listStatus(bulkOutputPath)) {
+      String name = family.getPath().getName();
+      if (name.startsWith(".") || name.startsWith("_")) {
+        continue;
+      }
+      if (!family.isDirectory()) {
+        throw new IOException("Expected a column family directory: " + family.getPath());
+      }
+      for (FileStatus hfile : fs.listStatus(family.getPath())) {
+        if (hfile.isDirectory()) {
+          // BulkLoadHFiles otherwise silently skips this layout and can report partial success.
+          throw new IOException(
+            "Unexpected nested directory in restore HFiles: " + hfile.getPath());
+        }
+      }
+    }
   }
 
   private static class IncrementalBackupDistCp extends DistCp {

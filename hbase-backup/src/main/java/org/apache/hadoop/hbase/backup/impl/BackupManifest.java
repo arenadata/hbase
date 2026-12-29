@@ -42,6 +42,8 @@ import org.apache.yetus.audience.InterfaceAudience;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.hbase.thirdparty.com.google.protobuf.UnknownFieldSet;
+
 import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.BackupProtos;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.HBaseProtos;
@@ -107,6 +109,8 @@ public class BackupManifest {
 
     }
 
+    private BackupProtos.BackupMetadata metadata;
+    private UnknownFieldSet unknownFields = UnknownFieldSet.getDefaultInstance();
     private String backupId;
     private BackupType type;
     private String rootDir;
@@ -152,6 +156,8 @@ public class BackupManifest {
         : BackupType.INCREMENTAL;
 
       BackupImage image = new BackupImage(backupId, type, rootDir, tableList, startTs, completeTs);
+      image.metadata = im.hasMetadata() ? im.getMetadata() : null;
+      image.unknownFields = im.getUnknownFields();
       for (BackupProtos.BackupImage img : ancestorList) {
         image.addAncestor(fromProto(img));
       }
@@ -166,7 +172,15 @@ public class BackupManifest {
      * dir.
      */
     BackupProtos.BackupImage toProto() {
+      return toProto(true);
+    }
+
+    private BackupProtos.BackupImage toProto(boolean rootImage) {
       BackupProtos.BackupImage.Builder builder = BackupProtos.BackupImage.newBuilder();
+      builder.setUnknownFields(unknownFields);
+      if (rootImage && metadata != null) {
+        builder.setMetadata(metadata);
+      }
       builder.setBackupId(backupId);
       builder.setCompleteTs(completeTs);
       builder.setStartTs(startTs);
@@ -182,7 +196,7 @@ public class BackupManifest {
 
       if (ancestors != null) {
         for (BackupImage im : ancestors) {
-          builder.addAncestors(im.toProto());
+          builder.addAncestors(im.toProto(false));
         }
       }
 
@@ -383,6 +397,7 @@ public class BackupManifest {
     this.backupImage = builder.withBackupId(backup.getBackupId()).withType(backup.getType())
       .withRootDir(backup.getBackupRootDir()).withTableList(backup.getTableNames())
       .withStartTime(backup.getStartTs()).withCompleteTime(backup.getCompleteTs()).build();
+    this.backupImage.metadata = backup.getMetadata();
   }
 
   /**
@@ -396,6 +411,7 @@ public class BackupManifest {
     this.backupImage = builder.withBackupId(backup.getBackupId()).withType(backup.getType())
       .withRootDir(backup.getBackupRootDir()).withTableList(tables)
       .withStartTime(backup.getStartTs()).withCompleteTime(backup.getCompleteTs()).build();
+    this.backupImage.metadata = backup.getMetadata();
   }
 
   /**
@@ -570,6 +586,7 @@ public class BackupManifest {
 
   public BackupInfo toBackupInfo() {
     BackupInfo info = new BackupInfo();
+    info.setMetadata(backupImage.metadata);
     info.setType(backupImage.getType());
     List<TableName> list = backupImage.getTableNames();
     TableName[] tables = new TableName[list.size()];

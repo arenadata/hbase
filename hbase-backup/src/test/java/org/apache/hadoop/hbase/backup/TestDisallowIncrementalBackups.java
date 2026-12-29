@@ -18,23 +18,22 @@
 package org.apache.hadoop.hbase.backup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.TableName;
-import org.apache.hadoop.hbase.backup.impl.BackupAdminImpl;
-import org.apache.hadoop.hbase.backup.impl.BackupSystemTable;
-import org.apache.hadoop.hbase.backup.impl.FullTableBackupClient;
 import org.apache.hadoop.hbase.backup.impl.IncrementalBackupsDisallowedException;
-import org.apache.hadoop.hbase.backup.impl.IncrementalTableBackupClient;
-import org.apache.hadoop.hbase.client.Connection;
-import org.apache.hadoop.hbase.client.ConnectionFactory;
+import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.testclassification.LargeTests;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-
-import org.apache.hbase.thirdparty.com.google.common.collect.Lists;
 
 @Tag(LargeTests.TAG)
 public class TestDisallowIncrementalBackups extends TestBackupBase {
@@ -44,46 +43,38 @@ public class TestDisallowIncrementalBackups extends TestBackupBase {
   }
 
   @Test
-  public void testItDisallowsIncrementalBackups() throws IOException {
-    List<TableName> tables = Lists.newArrayList(table1, table2);
+  public void testExpandedRequestChecksEachBaseAndFallsBackToRealFull() throws IOException {
+    List<TableName> tables = Arrays.asList(table1, table2);
+    try (BackupAdmin client = getBackupAdmin();
+      Admin admin = TEST_UTIL.getConnection().getAdmin()) {
+      String original = client.backupTables(
+        createBackupRequest(BackupType.FULL, Collections.singletonList(table1), BACKUP_ROOT_DIR));
+      admin.disableTable(table1);
+      admin.truncateTable(table1, true);
+      assertTrue(client.getBackupInfo(original).isDisallowFurtherIncrementals());
 
-    try (Connection conn = ConnectionFactory.createConnection(conf1);
-      BackupSystemTable backupSystemTable = new BackupSystemTable(conn)) {
-      BackupAdminImpl client = new BackupAdminImpl(conn);
+      // This is the latest FULL in the root, but it does not cover the truncated table.
+      List<TableName> selected = Collections.singletonList(table2);
+      String other =
+        client.backupTables(createBackupRequest(BackupType.FULL, selected, BACKUP_ROOT_DIR));
+      assertFalse(client.getBackupInfo(other).isDisallowFurtherIncrementals());
+      BackupRequest request =
+        createBackupRequest(BackupType.INCREMENTAL, selected, BACKUP_ROOT_DIR);
+      BackupRequest strict =
+        new BackupRequest.Builder(request).withFailOnDisallowedIncrementals(true).build();
+      assertThrows(IncrementalBackupsDisallowedException.class, () -> client.backupTables(strict));
+      assertEquals(selected, strict.getTableList());
 
-      insertIntoTable(conn, table1, famName, 1, 10);
-      BackupRequest req = createBackupRequest(BackupType.FULL, tables, BACKUP_ROOT_DIR);
-      checkSucceeded(client.backupTables(req));
-      // Invalidate the backup
-      conn.getAdmin().disableTable(table1);
-      conn.getAdmin().truncateTable(table1, true);
-      req = createBackupRequest(BackupType.INCREMENTAL, tables, BACKUP_ROOT_DIR);
-
-      // Should fall back to full table backup class
-      assertEquals(BackupClientFactory.create(conn, "backupId", req).getClass(),
-        FullTableBackupClient.class);
-
-      // Release the lock created by initializing the TableBackupClient. This lock is taken by
-      // instantiating the TableBackupClient when we call BackupClientFactory#create, and is never
-      // released because we don't call TableBackupClient#execute
-      backupSystemTable.finishBackupExclusiveOperation();
-
-      // should throw error
-      final BackupRequest failOnDisallowIncrementalsReq =
-        new BackupRequest.Builder().withBackupType(BackupType.INCREMENTAL).withTableList(tables)
-          .withTargetRootDir(BACKUP_ROOT_DIR).withNoChecksumVerify(true)
-          .withFailOnDisallowedIncrementals(true).build();
-      assertThrows(IncrementalBackupsDisallowedException.class,
-        () -> BackupClientFactory.create(conn, "backupId", failOnDisallowIncrementalsReq));
-
-      req = createBackupRequest(BackupType.FULL, tables, BACKUP_ROOT_DIR);
-      String fullBackupId = client.backupTables(req);
-      checkSucceeded(fullBackupId);
-
-      // Check that the backup line allows for incremental backups
-      assertEquals(
-        BackupClientFactory.create(conn, "backupId", failOnDisallowIncrementalsReq).getClass(),
-        IncrementalTableBackupClient.class);
+      String replacement = client.backupTables(request);
+      BackupInfo info = client.getBackupInfo(replacement);
+      assertEquals(BackupInfo.BackupState.COMPLETE, info.getState());
+      assertEquals(BackupType.FULL, info.getType());
+      assertEquals(new HashSet<>(tables), info.getTables());
+      assertEquals(BackupType.FULL,
+        HBackupFileSystem.getManifest(conf1, new Path(BACKUP_ROOT_DIR), replacement).getType());
+      assertEquals(BackupType.INCREMENTAL, request.getBackupType());
+      String incremental = client.backupTables(strict);
+      assertEquals(BackupType.INCREMENTAL, client.getBackupInfo(incremental).getType());
     }
   }
 }

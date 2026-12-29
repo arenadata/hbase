@@ -95,6 +95,7 @@ public abstract class TableBackupClient {
     backupInfo = backupManager.createBackupInfo(backupId, request.getBackupType(), tableList,
       request.getTargetRootDir(), request.getTotalTasks(), request.getBandwidth(),
       request.getNoChecksumVerify());
+    backupInfo.setMetadata(BackupMetadataWriter.capture(conn, request));
     if (tableList == null || tableList.isEmpty()) {
       this.tableList = new ArrayList<>(backupInfo.getTables());
     }

@@ -1,0 +1,131 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: HBase image
+
+on:
+  workflow_dispatch:
+    inputs:
+      hbase_ref:
+        description: Arenadata HBase branch, tag or SHA (defaults to the workflow commit)
+        type: string
+      publish:
+        description: Publish the tested image to GitHub Container Registry
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  HADOOP_VERSION: '3.3.6'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: dev-support/hbase-image
+
+      - name: Check out the selected HBase revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.hbase_ref || github.sha }}
+          path: source
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+          cache-dependency-path: source/**/pom.xml
+          server-id: arenadata
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
+
+      - name: Assemble Arenadata HBase
+        working-directory: source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mvn -B -ntp -pl hbase-assembly -am -Dhadoop.profile=3.0 -Drat.skip=true \
+            -DskipTests -Dassembly.attach=false -Dmaven.javadoc.skip=true package assembly:single
+          mapfile -t archives < <(find hbase-assembly/target -maxdepth 1 -name 'hbase-*-bin.tar.gz' ! -name '*-client-bin.tar.gz')
+          [[ ${#archives[@]} == 1 ]]
+          version=${archives[0]##*/hbase-}
+          version=${version%-bin.tar.gz}
+          [[ "$version" =~ ^[0-9][0-9A-Za-z._-]*$ ]]
+          mv "${archives[0]}" ../dev-support/hbase-image/hbase-bin.tar.gz
+          echo "HBASE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "SOURCE_REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build and check the runtime
+        id: image
+        shell: bash
+        run: |
+          tag="arenadata-$HBASE_VERSION-hadoop$HADOOP_VERSION-${SOURCE_REVISION:0:12}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$tag"
+          docker build --platform linux/amd64 --tag "$image" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_REVISION" \
+            --label "org.opencontainers.image.version=$HBASE_VERSION" \
+            --build-arg HADOOP_VERSION="$HADOOP_VERSION" --build-arg HBASE_VERSION="$HBASE_VERSION" \
+            dev-support/hbase-image
+          docker run --rm --platform linux/amd64 --network none "$image" version | grep -Fx "HBase $HBASE_VERSION"
+          docker run --rm -i --platform linux/amd64 --network none --entrypoint bash "$image" -s \
+            < dev-support/hbase-image/check-hdfs.sh
+          docker save "$image" | gzip -1 > hbase-image.tar.gz
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "HBASE_IMAGE=$image" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hbase-image
+          path: hbase-image.tar.gz
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hbase-image
+      - name: Push the checked image
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$IMAGE" == "ghcr.io/${GITHUB_REPOSITORY,,}:"* ]]
+          docker load -i hbase-image.tar.gz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          [[ "$digest" == "${IMAGE%:*}@sha256:"* ]]
+          echo "HBASE_IMAGE=$digest" >> "$GITHUB_STEP_SUMMARY"

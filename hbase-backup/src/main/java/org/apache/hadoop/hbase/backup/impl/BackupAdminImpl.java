@@ -55,7 +55,7 @@ import org.apache.yetus.audience.InterfaceAudience;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.hbase.thirdparty.com.google.common.collect.Lists;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.BackupProtos.BackupMetadata;
 
 @InterfaceAudience.Private
 public class BackupAdminImpl implements BackupAdmin {
@@ -480,8 +480,11 @@ public class BackupAdminImpl implements BackupAdmin {
   @Override
   public String backupTables(BackupRequest request) throws IOException {
     BackupType type = request.getBackupType();
+    BackupMetadataWriter.validate(conn.getConfiguration(), request.getMetadata());
     String targetRootDir = request.getTargetRootDir();
     List<TableName> tableList = request.getTableList();
+    // Preserve the requested set before the native incremental backup expands the table list.
+    BackupMetadata metadata = BackupMetadataWriter.stampSetSelection(conn, request);
 
     String backupId = BackupRestoreConstants.BACKUPID_PREFIX + EnvironmentEdgeManager.currentTime();
     if (type == BackupType.INCREMENTAL) {
@@ -497,16 +500,14 @@ public class BackupAdminImpl implements BackupAdmin {
 
         throw new IOException(msg);
       }
-      if (tableList != null) {
-        tableList.removeAll(incrTableSet);
-        if (!tableList.isEmpty()) {
-          String extraTables = StringUtils.join(tableList, ",");
-          String msg = "Some tables (" + extraTables + ") haven't gone through full backup. "
-            + "Perform full backup on " + extraTables + " first, " + "then retry the command";
-          throw new IOException(msg);
-        }
+      if (tableList != null && !incrTableSet.containsAll(tableList)) {
+        List<TableName> missing = new ArrayList<>(tableList);
+        missing.removeAll(incrTableSet);
+        String extraTables = StringUtils.join(missing, ",");
+        throw new IOException("Some tables (" + extraTables + ") haven't gone through full backup. "
+          + "Perform full backup on " + extraTables + " first, then retry the command");
       }
-      tableList = Lists.newArrayList(incrTableSet);
+      tableList = new ArrayList<>(incrTableSet);
     }
     if (tableList != null && !tableList.isEmpty()) {
       for (TableName table : tableList) {
@@ -519,7 +520,10 @@ public class BackupAdminImpl implements BackupAdmin {
           throw new IOException(
             "Target backup directory " + targetTableBackupDir + " exists already.");
         }
-        outputFs.mkdirs(targetTableBackupDirPath);
+        // Incremental copy creates its directories after the chain has been validated.
+        if (type == BackupType.FULL) {
+          outputFs.mkdirs(targetTableBackupDirPath);
+        }
       }
       ArrayList<TableName> nonExistingTableList = null;
       try (Admin admin = conn.getAdmin()) {
@@ -535,7 +539,10 @@ public class BackupAdminImpl implements BackupAdmin {
       if (nonExistingTableList != null) {
         if (type == BackupType.INCREMENTAL) {
           // Update incremental backup set
-          tableList = excludeNonExistingTables(tableList, nonExistingTableList);
+          tableList.removeAll(nonExistingTableList);
+          if (tableList.isEmpty()) {
+            throw new IOException("No tables left for incremental backup at " + targetRootDir);
+          }
         } else {
           // Throw exception only in full mode - we try to backup non-existing table
           throw new IOException(
@@ -544,32 +551,12 @@ public class BackupAdminImpl implements BackupAdmin {
       }
     }
 
-    // update table list
-    BackupRequest.Builder builder = new BackupRequest.Builder();
-    request = builder.withBackupType(request.getBackupType()).withTableList(tableList)
-      .withTargetRootDir(request.getTargetRootDir()).withBackupSetName(request.getBackupSetName())
-      .withTotalTasks(request.getTotalTasks()).withBandwidthPerTasks((int) request.getBandwidth())
-      .withNoChecksumVerify(request.getNoChecksumVerify()).build();
-
-    TableBackupClient client;
-    try {
-      client = BackupClientFactory.create(conn, backupId, request);
-    } catch (IOException e) {
-      LOG.error("There is an active session already running");
-      throw e;
-    }
-
+    request =
+      new BackupRequest.Builder(request).withTableList(tableList).withMetadata(metadata).build();
+    TableBackupClient client = BackupClientFactory.create(conn, backupId, request);
     client.execute();
 
     return backupId;
-  }
-
-  private List<TableName> excludeNonExistingTables(List<TableName> tableList,
-    List<TableName> nonExistingTableList) {
-    for (TableName table : nonExistingTableList) {
-      tableList.remove(table);
-    }
-    return tableList;
   }
 
   @Override

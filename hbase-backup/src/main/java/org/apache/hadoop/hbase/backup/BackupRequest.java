@@ -18,8 +18,11 @@
 package org.apache.hadoop.hbase.backup;
 
 import java.util.List;
+import java.util.Map;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.yetus.audience.InterfaceAudience;
+
+import org.apache.hadoop.hbase.shaded.protobuf.generated.BackupProtos.BackupMetadata;
 
 /**
  * POJO class for backup request
@@ -35,6 +38,26 @@ public final class BackupRequest {
       request = new BackupRequest();
     }
 
+    /**
+     * Retains client options when expanding the table list or switching to a FULL backup.
+     */
+    public Builder(BackupRequest source) {
+      this();
+      request.type = source.type;
+      request.tableList = source.tableList;
+      request.targetRootDir = source.targetRootDir;
+      request.totalTasks = source.totalTasks;
+      request.bandwidth = source.bandwidth;
+      request.noChecksumVerify = source.noChecksumVerify;
+      request.backupSetName = source.backupSetName;
+      request.metadata = source.metadata;
+      request.yarnPoolName = source.yarnPoolName;
+      request.failOnDisallowedIncrementals = source.failOnDisallowedIncrementals;
+    }
+
+    /**
+     * Reject an invalidated incremental chain instead of taking a FULL backup automatically.
+     */
     public Builder withFailOnDisallowedIncrementals(boolean failOnDisallowedIncrementals) {
       request.failOnDisallowedIncrementals = failOnDisallowedIncrementals;
       return this;
@@ -57,6 +80,11 @@ public final class BackupRequest {
 
     public Builder withBackupSetName(String setName) {
       request.setBackupSetName(setName);
+      return this;
+    }
+
+    public Builder withMetadata(BackupMetadata metadata) {
+      request.metadata = metadata;
       return this;
     }
 
@@ -93,6 +121,7 @@ public final class BackupRequest {
   private long bandwidth = -1L;
   private boolean noChecksumVerify = false;
   private String backupSetName;
+  private BackupMetadata metadata;
   private String yarnPoolName;
   private boolean failOnDisallowedIncrementals = false;
 
@@ -155,6 +184,30 @@ public final class BackupRequest {
 
   public boolean getNoChecksumVerify() {
     return noChecksumVerify;
+  }
+
+  public BackupMetadata getMetadata() {
+    return metadata;
+  }
+
+  /** Validates backup annotations for native and service clients. */
+  public static void validateAnnotations(String description, Map<String, String> labels) {
+    if (description != null && description.length() > 1024) {
+      throw new IllegalArgumentException("Backup description exceeds 1024 characters");
+    }
+    if (labels == null) {
+      return;
+    }
+    for (Map.Entry<String, String> label : labels.entrySet()) {
+      String key = label.getKey();
+      String value = label.getValue();
+      if (key == null || key.trim().isEmpty() || key.contains("=")) {
+        throw new IllegalArgumentException("Label keys must be nonblank and must not contain '='");
+      }
+      if (value == null || value.isEmpty()) {
+        throw new IllegalArgumentException("Label values must be nonempty");
+      }
+    }
   }
 
   public String getBackupSetName() {

@@ -19,8 +19,10 @@ package org.apache.hadoop.hbase.backup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -34,6 +36,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hbase.HBaseTestingUtility;
 import org.apache.hadoop.hbase.MiniHBaseCluster;
@@ -41,9 +49,17 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.backup.BackupInfo.BackupState;
 import org.apache.hadoop.hbase.backup.impl.BackupManager;
 import org.apache.hadoop.hbase.backup.impl.BackupSystemTable;
-import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.backup.impl.ExclusiveOperationException;
+import org.apache.hadoop.hbase.backup.impl.IncrementalBackupsDisallowedException;
+import org.apache.hadoop.hbase.backup.util.BackupSet;
 import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.Put;
+import org.apache.hadoop.hbase.client.Result;
+import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.testclassification.LargeTests;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -105,12 +121,8 @@ public class TestBackupSystemTable {
   }
 
   private void cleanBackupTable() throws IOException {
-    Admin admin = UTIL.getAdmin();
-    admin.disableTable(BackupSystemTable.getTableName(conf));
-    admin.truncateTable(BackupSystemTable.getTableName(conf), true);
-    if (admin.isTableDisabled(BackupSystemTable.getTableName(conf))) {
-      admin.enableTable(BackupSystemTable.getTableName(conf));
-    }
+    // The post-truncate observer itself opens backup:system while the table is being recreated.
+    UTIL.deleteTableData(BackupSystemTable.getTableName(conf)).close();
   }
 
   @Test
@@ -325,6 +337,101 @@ public class TestBackupSystemTable {
    */
 
   @Test
+  public void testSetInstanceSurvivesEditsButNotLegacyDeletion() throws IOException {
+    String name = "observed";
+    byte[] key = Bytes.toBytes("backupset:" + name);
+    byte[] meta = Bytes.toBytes("meta");
+    byte[] members = Bytes.toBytes("tables");
+    byte[] uuid = Bytes.toBytes("uuid");
+    try (Table raw = conn.getTable(BackupSystemTable.getTableName(conf))) {
+      assertNull(table.ensureBackupSetInstance(name));
+      // A legacy client writes only the original membership qualifier.
+      raw.put(new Put(key).addColumn(meta, members, Bytes.toBytes("B,A")));
+      long created = raw.get(new Get(key)).getColumnLatestCell(meta, members).getTimestamp();
+      assertNull(table.readBackupSetInstance(name));
+      assertNull(raw.get(new Get(key)).getValue(meta, uuid));
+
+      BackupSet first = table.ensureBackupSetInstance(name);
+      String instance = first.getInstanceId();
+      assertEquals(UUID.fromString(instance).toString(), instance);
+      Result row = raw.get(new Get(key));
+      assertEquals(2, row.getFamilyMap(meta).size());
+      assertEquals(instance, Bytes.toString(row.getValue(meta, uuid)));
+      assertEquals(created, row.getColumnLatestCell(meta, uuid).getTimestamp());
+      assertEquals(created, row.getColumnLatestCell(meta, members).getTimestamp());
+      assertEquals("B,A", Bytes.toString(row.getValue(meta, members)));
+
+      table.removeFromBackupSet(name, new String[] { "B" });
+      BackupSet edited = table.readBackupSetInstance(name);
+      assertEquals(instance, edited.getInstanceId());
+      assertEquals(Collections.singletonList(TableName.valueOf("A")), edited.getTables());
+      table.addToBackupSet(name, new String[] { "B" });
+      assertEquals(instance, table.ensureBackupSetInstance(name).getInstanceId());
+      assertEquals(instance, table.readBackupSetInstance(name).getInstanceId());
+
+      // Legacy deletion removes the family, including the UUID.
+      raw.delete(new Delete(key).addFamily(meta));
+      assertNull(table.readBackupSetInstance(name));
+      table.addToBackupSet(name, new String[] { "A", "B" });
+      assertNull(table.readBackupSetInstance(name));
+      BackupSet recreated = table.ensureBackupSetInstance(name);
+      assertNotNull(recreated.getInstanceId());
+      assertNotEquals(instance, recreated.getInstanceId());
+    } finally {
+      table.deleteBackupSet(name);
+    }
+  }
+
+  @Test
+  public void testInvalidSetIdentityIsNeverReplaced() throws IOException {
+    String name = "invalid-id";
+    byte[] key = Bytes.toBytes("backupset:" + name);
+    byte[] meta = Bytes.toBytes("meta");
+    byte[] uuid = Bytes.toBytes("uuid");
+    table.addToBackupSet(name, new String[] { "A" });
+    try (Table raw = conn.getTable(BackupSystemTable.getTableName(conf))) {
+      for (String invalid : new String[] { "broken", "1-2-3-4-5" }) {
+        raw.put(new Put(key).addColumn(meta, uuid, Bytes.toBytes(invalid)));
+        assertThrows(IOException.class, () -> table.readBackupSetInstance(name));
+        assertThrows(IOException.class, () -> table.ensureBackupSetInstance(name));
+        assertEquals(invalid, Bytes.toString(raw.get(new Get(key)).getValue(meta, uuid)));
+      }
+    } finally {
+      table.deleteBackupSet(name);
+    }
+  }
+
+  @Test
+  public void testConcurrentObserversRegisterOneInstance() throws Exception {
+    String name = "concurrent-observers";
+    table.addToBackupSet(name, new String[] { "A" });
+    CountDownLatch ready = new CountDownLatch(4);
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService workers = Executors.newFixedThreadPool(4);
+    try {
+      List<Future<BackupSet>> results = new ArrayList<>();
+      for (int i = 0; i < 4; i++) {
+        results.add(workers.submit(() -> {
+          ready.countDown();
+          start.await();
+          return table.ensureBackupSetInstance(name);
+        }));
+      }
+      assertTrue(ready.await(30, TimeUnit.SECONDS));
+      start.countDown();
+      String instance = results.get(0).get(30, TimeUnit.SECONDS).getInstanceId();
+      assertNotNull(instance);
+      for (Future<BackupSet> result : results) {
+        assertEquals(instance, result.get(30, TimeUnit.SECONDS).getInstanceId());
+      }
+      assertEquals(instance, table.readBackupSetInstance(name).getInstanceId());
+    } finally {
+      workers.shutdownNow();
+      table.deleteBackupSet(name);
+    }
+  }
+
+  @Test
   public void testBackupSetAddNotExists() throws IOException {
     try (BackupSystemTable table = new BackupSystemTable(conn)) {
 
@@ -464,6 +571,55 @@ public class TestBackupSystemTable {
       assertTrue(list.get(1).equals(setName2));
 
       cleanBackupTable();
+    }
+  }
+
+  @Test
+  public void testOnlyCompletedFullInTheSameRootCanReplaceAnInvalidatedBase() throws IOException {
+    TableName name = TableName.valueOf("truncated");
+    String root = "/truncate-test";
+    BackupRequest request = new BackupRequest.Builder().withTargetRootDir(root)
+      .withTableList(Collections.singletonList(name)).withBackupType(BackupType.INCREMENTAL)
+      .withFailOnDisallowedIncrementals(true).build();
+    try {
+      table.addIncrementalBackupTableSet(Collections.singleton(name), root);
+      BackupInfo base =
+        new BackupInfo("backup_100", BackupType.FULL, new TableName[] { name }, root);
+      base.setState(BackupState.COMPLETE);
+      base.setDisallowFurtherIncrementals(true);
+      table.updateBackupInfo(base);
+      BackupInfo newer =
+        new BackupInfo("backup_200", BackupType.FULL, new TableName[] { name }, root);
+      newer.setState(BackupState.FAILED);
+      table.updateBackupInfo(newer);
+      assertThrows(IncrementalBackupsDisallowedException.class,
+        () -> BackupClientFactory.create(conn, "backup_300", request));
+      newer.setState(BackupState.COMPLETE);
+      newer.setBackupRootDir(root + "/other");
+      table.updateBackupInfo(newer);
+      assertThrows(IncrementalBackupsDisallowedException.class,
+        () -> BackupClientFactory.create(conn, "backup_300", request));
+
+      table.deleteBackupInfo(base.getBackupId());
+      IOException missing = assertThrows(IOException.class,
+        () -> BackupClientFactory.create(conn, "backup_300", request));
+      assertTrue(missing.getMessage().contains("No completed FULL backup"));
+      table.startBackupExclusiveOperation();
+      table.finishBackupExclusiveOperation();
+    } finally {
+      cleanBackupTable();
+    }
+  }
+
+  @Test
+  public void testTruncateCannotReleaseAnotherBackupSession() throws IOException {
+    table.startBackupExclusiveOperation();
+    try {
+      assertThrows(ExclusiveOperationException.class, () -> cluster.getMaster()
+        .getMasterCoprocessorHost().preTruncateTable(TableName.valueOf("busy")));
+      assertThrows(ExclusiveOperationException.class, table::startBackupExclusiveOperation);
+    } finally {
+      table.finishBackupExclusiveOperation();
     }
   }
 

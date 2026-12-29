@@ -17,6 +17,9 @@
  */
 package org.apache.hadoop.hbase.backup.impl;
 
+import static org.apache.hadoop.hbase.backup.BackupInfo.withRoot;
+import static org.apache.hadoop.hbase.backup.BackupInfo.withState;
+import static org.apache.hadoop.hbase.backup.BackupInfo.withType;
 import static org.apache.hadoop.hbase.backup.BackupRestoreConstants.JOB_NAME_CONF_KEY;
 
 import java.io.IOException;
@@ -24,11 +27,13 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.LocatedFileStatus;
 import org.apache.hadoop.fs.Path;
@@ -37,6 +42,7 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.backup.BackupCopyJob;
 import org.apache.hadoop.hbase.backup.BackupInfo;
 import org.apache.hadoop.hbase.backup.BackupInfo.BackupPhase;
+import org.apache.hadoop.hbase.backup.BackupInfo.BackupState;
 import org.apache.hadoop.hbase.backup.BackupRequest;
 import org.apache.hadoop.hbase.backup.BackupRestoreFactory;
 import org.apache.hadoop.hbase.backup.BackupType;
@@ -57,7 +63,6 @@ import org.apache.hadoop.hbase.snapshot.SnapshotTTLExpiredException;
 import org.apache.hadoop.hbase.util.CommonFSUtils;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
 import org.apache.hadoop.hbase.util.HFileArchiveUtil;
-import org.apache.hadoop.hbase.wal.AbstractFSWALProvider;
 import org.apache.hadoop.util.Tool;
 import org.apache.yetus.audience.InterfaceAudience;
 import org.slf4j.Logger;
@@ -75,6 +80,8 @@ import org.apache.hadoop.hbase.shaded.protobuf.generated.SnapshotProtos;
 public class IncrementalTableBackupClient extends TableBackupClient {
   private static final Logger LOG = LoggerFactory.getLogger(IncrementalTableBackupClient.class);
 
+  private Map<TableName, BackupInfo> fullBackups;
+
   protected IncrementalTableBackupClient() {
   }
 
@@ -83,26 +90,65 @@ public class IncrementalTableBackupClient extends TableBackupClient {
     super(conn, backupId, request);
   }
 
-  protected List<String> filterMissingFiles(List<String> incrBackupFileList) throws IOException {
-    List<String> list = new ArrayList<>();
-    for (String file : incrBackupFileList) {
-      Path p = new Path(file);
-      if (fs.exists(p) || isActiveWalPath(p)) {
-        list.add(file);
-      } else {
-        LOG.warn("Can't find file: " + file);
+  @Override
+  public void init(Connection conn, String backupId, BackupRequest request) throws IOException {
+    super.init(conn, backupId, request);
+    // TRUNCATE uses the same exclusive session. Check the bases only after acquiring it.
+    try {
+      fullBackups = resolveFullBackups(request);
+    } catch (IOException | RuntimeException | Error failure) {
+      try {
+        backupManager.finishBackupSession();
+      } catch (IOException releaseFailure) {
+        releaseFailure.addSuppressed(failure);
+        throw releaseFailure;
       }
+      throw failure;
     }
-    return list;
   }
 
   /**
-   * Check if a given path is belongs to active WAL directory
-   * @param p path
-   * @return true, if yes
+   * Resolves the most recent completed FULL for each live table in the expanded request. A later
+   * FULL of another table cannot clear a TRUNCATE restriction.
    */
-  protected boolean isActiveWalPath(Path p) {
-    return !AbstractFSWALProvider.isArchivedLogFile(p);
+  private Map<TableName, BackupInfo> resolveFullBackups(BackupRequest request) throws IOException {
+    Set<TableName> tables = backupInfo.getTables();
+    Set<TableName> current = backupManager.getIncrementalBackupTableSet();
+    if (tables.isEmpty() || !current.containsAll(tables)) {
+      throw new IOException(
+        "Incremental backup table set is empty or has changed, retry the backup");
+    }
+    // The admin expands the set before waiting for the lock and omits deleted tables.
+    for (TableName table : current) {
+      if (!tables.contains(table) && tableExists(table, conn)) {
+        throw new IOException("Incremental backup table set has changed, retry the backup");
+      }
+    }
+
+    Map<TableName, BackupInfo> bases = new HashMap<>();
+    for (BackupInfo full : backupManager.getBackupHistory(withRoot(backupInfo.getBackupRootDir()),
+      withState(BackupState.COMPLETE), withType(BackupType.FULL))) {
+      for (TableName table : full.getTables()) {
+        if (tables.contains(table)) {
+          bases.putIfAbsent(table, full);
+        }
+      }
+      if (bases.size() == tables.size()) {
+        break;
+      }
+    }
+    if (bases.size() != tables.size()) {
+      Set<TableName> remaining = new HashSet<>(tables);
+      remaining.removeAll(bases.keySet());
+      throw new IOException(
+        "No completed FULL backup for " + remaining + " at " + backupInfo.getBackupRootDir());
+    }
+    for (BackupInfo base : bases.values()) {
+      if (base.isDisallowFurtherIncrementals()) {
+        throw new IncrementalBackupsDisallowedException(request);
+      }
+    }
+    return bases;
   }
 
   protected static int getIndex(TableName tbl, List<TableName> sTableList) {
@@ -286,14 +332,12 @@ public class IncrementalTableBackupClient extends TableBackupClient {
   @Override
   public void execute() throws IOException, ColumnFamilyMismatchException {
     try {
-      Map<TableName, String> tablesToFullBackupIds = getFullBackupIds();
-      verifyCfCompatibility(backupInfo.getTables(), tablesToFullBackupIds);
+      verifyCfCompatibility();
 
       // case PREPARE_INCREMENTAL:
       beginBackup(backupManager, backupInfo);
       backupInfo.setPhase(BackupPhase.PREPARE_INCREMENTAL);
-      LOG.debug("For incremental backup, current table set is "
-        + backupManager.getIncrementalBackupTableSet());
+      LOG.debug("Incremental backup tables: {}", backupInfo.getTables());
       newTimestamps = ((IncrementalBackupManager) backupManager).getIncrBackupLogFileMap();
     } catch (Exception e) {
       // fail the overall backup and return
@@ -307,10 +351,7 @@ public class IncrementalTableBackupClient extends TableBackupClient {
       // copy out the table and region info files for each table
       BackupUtils.copyTableRegionInfo(conn, backupInfo, conf);
       setupRegionLocator();
-      // convert WAL to HFiles and copy them to .tmp under BACKUP_ROOT
-      convertWALsToHFiles();
-      incrementalCopyHFiles(new String[] { getBulkOutputDir().toString() },
-        backupInfo.getBackupRootDir());
+      convertAndCopyWALs();
     } catch (Exception e) {
       String msg = "Unexpected exception in incremental-backup: incremental copy " + backupId;
       // fail the overall backup and return
@@ -321,10 +362,6 @@ public class IncrementalTableBackupClient extends TableBackupClient {
     // set overall backup status: complete. Here we make sure to complete the backup.
     // After this checkpoint, even if entering cancel process, will let the backup finished
     try {
-      // Set the previousTimestampMap which is before this current log roll to the manifest.
-      Map<TableName, Map<String, Long>> previousTimestampMap = backupManager.readLogTimestampMap();
-      backupInfo.setIncrTimestampMap(previousTimestampMap);
-
       // The table list in backupInfo is good for both full backup and incremental backup.
       // For incremental backup, it contains the incremental backup table set.
       backupManager.writeRegionServerLogTimestamp(backupInfo.getTables(), newTimestamps);
@@ -391,24 +428,27 @@ public class IncrementalTableBackupClient extends TableBackupClient {
     }
   }
 
-  protected void convertWALsToHFiles() throws IOException {
-    // get incremental backup file list and prepare parameters for DistCp
-    List<String> incrBackupFileList = backupInfo.getIncrBackupFileList();
-    // Get list of tables in incremental backup set
-    Set<TableName> tableSet = backupManager.getIncrementalBackupTableSet();
-    // filter missing files out (they have been copied by previous backups)
-    incrBackupFileList = filterMissingFiles(incrBackupFileList);
-    List<String> tableList = new ArrayList<String>();
-    for (TableName table : tableSet) {
-      // Check if table exists
-      if (tableExists(table, conn)) {
-        tableList.add(table.getNameAsString());
-      } else {
-        LOG.warn("Table " + table + " does not exists. Skipping in WAL converter");
-      }
+  /**
+   * WALPlayer applies every input file to every selected table. Tables with an older FULL must not
+   * cause it to replay edits from before another table's TRUNCATE. Copy each group's HFiles before
+   * reusing the staging directory for the next group.
+   */
+  protected void convertAndCopyWALs() throws IOException {
+    List<String> logs = backupInfo.getIncrBackupFileList();
+    Map<Map<String, Long>, List<String>> groups = new HashMap<>();
+    for (TableName table : backupInfo.getTables()) {
+      Map<String, Long> checkpoint = backupInfo.getIncrTimestampMap().get(table);
+      groups.computeIfAbsent(checkpoint, ignored -> new ArrayList<>()).add(table.getNameAsString());
     }
-    walToHFiles(incrBackupFileList, tableList);
-
+    for (Map.Entry<Map<String, Long>, List<String>> group : groups.entrySet()) {
+      List<String> selected = IncrementalBackupManager.logsAfterCheckpoint(logs, group.getKey());
+      if (selected.isEmpty()) {
+        continue;
+      }
+      walToHFiles(selected, group.getValue());
+      incrementalCopyHFiles(new String[] { getBulkOutputDir().toString() },
+        backupInfo.getBackupRootDir());
+    }
   }
 
   protected boolean tableExists(TableName table, Connection conn) throws IOException {
@@ -417,44 +457,36 @@ public class IncrementalTableBackupClient extends TableBackupClient {
     }
   }
 
+  Configuration walPlayerConfiguration() {
+    Configuration job = new Configuration(conf);
+    // WALInputFormat looks for moved WALs in the archive. A missing input must fail the backup.
+    job.setBoolean(WALPlayer.IGNORE_MISSING_FILES, false);
+    job.set(WALPlayer.BULK_OUTPUT_CONF_KEY, getBulkOutputDir().toString());
+    job.set(WALPlayer.INPUT_FILES_SEPARATOR_KEY, ";");
+    job.setBoolean(HFileOutputFormat2.TABLE_NAME_WITH_NAMESPACE_INCLUSIVE_KEY, true);
+    job.setBoolean(WALPlayer.MULTI_TABLES_SUPPORT, true);
+    job.set(JOB_NAME_CONF_KEY, "Incremental_Backup-" + backupId);
+    job.setBoolean(HFileOutputFormat2.DISK_BASED_SORTING_ENABLED_KEY, true);
+    return job;
+  }
+
   protected void walToHFiles(List<String> dirPaths, List<String> tableList) throws IOException {
     Tool player = new WALPlayer();
-
-    // Player reads all files in arbitrary directory structure and creates
-    // a Map task for each file. We use ';' as separator
-    // because WAL file names contains ','
+    // WAL names can contain commas.
     String dirs = StringUtils.join(dirPaths, ';');
-    String jobname = "Incremental_Backup-" + backupId;
-
-    Path bulkOutputPath = getBulkOutputDir();
-    conf.set(WALPlayer.BULK_OUTPUT_CONF_KEY, bulkOutputPath.toString());
-    conf.set(WALPlayer.INPUT_FILES_SEPARATOR_KEY, ";");
-    conf.setBoolean(HFileOutputFormat2.TABLE_NAME_WITH_NAMESPACE_INCLUSIVE_KEY, true);
-    conf.setBoolean(WALPlayer.MULTI_TABLES_SUPPORT, true);
-    conf.set(JOB_NAME_CONF_KEY, jobname);
-
-    boolean diskBasedSortingEnabledOriginalValue = HFileOutputFormat2.diskBasedSortingEnabled(conf);
-    conf.setBoolean(HFileOutputFormat2.DISK_BASED_SORTING_ENABLED_KEY, true);
     String[] playerArgs = { dirs, StringUtils.join(tableList, ",") };
 
     try {
-      player.setConf(conf);
+      player.setConf(walPlayerConfiguration());
       int result = player.run(playerArgs);
       if (result != 0) {
         throw new IOException("WAL Player failed");
       }
-      conf.unset(WALPlayer.INPUT_FILES_SEPARATOR_KEY);
-      conf.unset(JOB_NAME_CONF_KEY);
     } catch (IOException e) {
       throw e;
     } catch (Exception ee) {
       throw new IOException("Can not convert from directory " + dirs
         + " (check Hadoop, HBase and WALPlayer M/R job logs) ", ee);
-    } finally {
-      conf.setBoolean(HFileOutputFormat2.DISK_BASED_SORTING_ENABLED_KEY,
-        diskBasedSortingEnabledOriginalValue);
-      conf.unset(WALPlayer.INPUT_FILES_SEPARATOR_KEY);
-      conf.unset(JOB_NAME_CONF_KEY);
     }
   }
 
@@ -502,56 +534,27 @@ public class IncrementalTableBackupClient extends TableBackupClient {
     return path;
   }
 
-  private void setupRegionLocator() throws IOException {
-    Map<TableName, String> fullBackupIds = getFullBackupIds();
-    try (BackupAdminImpl backupAdmin = new BackupAdminImpl(conn)) {
-
-      for (TableName tableName : backupInfo.getTables()) {
-        String fullBackupId = fullBackupIds.get(tableName);
-        BackupInfo fullBackupInfo = backupAdmin.getBackupInfo(fullBackupId);
-        String snapshotName = fullBackupInfo.getSnapshotName(tableName);
-        Path root = HBackupFileSystem.getTableBackupPath(tableName,
-          new Path(fullBackupInfo.getBackupRootDir()), fullBackupId);
-        String manifestDir =
-          SnapshotDescriptionUtils.getCompletedSnapshotDir(snapshotName, root).toString();
-        SnapshotRegionLocator.setSnapshotManifestDir(conf, manifestDir, tableName);
-      }
+  private void setupRegionLocator() {
+    for (TableName tableName : backupInfo.getTables()) {
+      BackupInfo full = fullBackups.get(tableName);
+      String snapshotName = full.getSnapshotName(tableName);
+      Path root = HBackupFileSystem.getTableBackupPath(tableName, new Path(full.getBackupRootDir()),
+        full.getBackupId());
+      String manifestDir =
+        SnapshotDescriptionUtils.getCompletedSnapshotDir(snapshotName, root).toString();
+      SnapshotRegionLocator.setSnapshotManifestDir(conf, manifestDir, tableName);
     }
-  }
-
-  private Map<TableName, String> getFullBackupIds() throws IOException {
-    // Ancestors are stored from newest to oldest, so we can iterate backwards
-    // in order to populate our backupId map with the most recent full backup
-    // for a given table
-    List<BackupManifest.BackupImage> images = getAncestors(backupInfo);
-    Map<TableName, String> results = new HashMap<>();
-    for (int i = images.size() - 1; i >= 0; i--) {
-      BackupManifest.BackupImage image = images.get(i);
-      if (image.getType() != BackupType.FULL) {
-        continue;
-      }
-
-      for (TableName tn : image.getTableNames()) {
-        results.put(tn, image.getBackupId());
-      }
-    }
-    return results;
   }
 
   /**
-   * Verifies that the current table descriptor CFs matches the descriptor CFs of the last full
-   * backup for the tables. This ensures CF compatibility across incremental backups. If a mismatch
-   * is detected, a full table backup should be taken, rather than an incremental one
+   * Verifies that each table still has the column families of its selected FULL snapshot.
    */
-  private void verifyCfCompatibility(Set<TableName> tables,
-    Map<TableName, String> tablesToFullBackupId) throws IOException, ColumnFamilyMismatchException {
+  private void verifyCfCompatibility() throws IOException, ColumnFamilyMismatchException {
     ColumnFamilyMismatchException.ColumnFamilyMismatchExceptionBuilder exBuilder =
       ColumnFamilyMismatchException.newBuilder();
-    try (Admin admin = conn.getAdmin(); BackupAdminImpl backupAdmin = new BackupAdminImpl(conn)) {
-      for (TableName tn : tables) {
-        String backupId = tablesToFullBackupId.get(tn);
-        BackupInfo fullBackupInfo = backupAdmin.getBackupInfo(backupId);
-
+    try (Admin admin = conn.getAdmin()) {
+      for (TableName tn : backupInfo.getTables()) {
+        BackupInfo fullBackupInfo = fullBackups.get(tn);
         ColumnFamilyDescriptor[] currentCfs = admin.getDescriptor(tn).getColumnFamilies();
         String snapshotName = fullBackupInfo.getSnapshotName(tn);
         Path root = HBackupFileSystem.getTableBackupPath(tn,

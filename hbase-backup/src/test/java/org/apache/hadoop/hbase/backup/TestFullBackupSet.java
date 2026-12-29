@@ -18,13 +18,21 @@
 package org.apache.hadoop.hbase.backup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.Collections;
 import java.util.List;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.backup.impl.BackupAdminImpl;
 import org.apache.hadoop.hbase.backup.impl.BackupSystemTable;
 import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.ConnectionFactory;
 import org.apache.hadoop.hbase.testclassification.LargeTests;
 import org.apache.hadoop.util.ToolRunner;
 import org.junit.jupiter.api.Tag;
@@ -57,10 +65,22 @@ public class TestFullBackupSet extends TestBackupBase {
 
       String[] args = new String[] { "create", "full", BACKUP_ROOT_DIR, "-s", name };
       // Run backup
-      int ret = ToolRunner.run(conf1, new BackupDriver(), args);
+      Configuration metadataEnabled = new Configuration(conf1);
+      metadataEnabled.setBoolean(BackupRestoreConstants.BACKUP_METADATA_WRITE_ENABLED, true);
+      metadataEnabled.unset(BackupRestoreConstants.BACKUP_SOURCE_CLUSTER_NAME);
+      int ret = ToolRunner.run(metadataEnabled, new BackupDriver(), args);
       assertTrue(ret == 0);
       List<BackupInfo> backups = table.getBackupHistory();
       assertTrue(backups.size() == 1);
+      String instance = table.readBackupSetInstance(name).getInstanceId();
+      assertEquals(
+        Collections.singletonMap(BackupRestoreConstants.BACKUP_SET_INSTANCE_ID_LABEL, instance),
+        backups.get(0).getMetadata().getLabelsMap());
+      assertEquals(name, backups.get(0).getMetadata().getBackupSetName());
+      assertEquals(backups.get(0).getMetadata(),
+        HBackupFileSystem
+          .getManifest(metadataEnabled, new Path(BACKUP_ROOT_DIR), backups.get(0).getBackupId())
+          .toBackupInfo().getMetadata());
       String backupId = backups.get(0).getBackupId();
       assertTrue(checkSucceeded(backupId));
 
@@ -79,6 +99,31 @@ public class TestFullBackupSet extends TestBackupBase {
       TEST_UTIL.deleteTable(table1_restore);
       LOG.info("restore into other table is complete");
       hba.close();
+
+      String legacy = "without-metadata";
+      table.addToBackupSet(legacy, new String[] { table1.getNameAsString() });
+      Configuration metadataDisabled = new Configuration(conf1);
+      metadataDisabled.setBoolean(BackupRestoreConstants.BACKUP_METADATA_WRITE_ENABLED, false);
+      assertEquals(0, ToolRunner.run(metadataDisabled, new BackupDriver(),
+        new String[] { "create", "full", BACKUP_ROOT_DIR, "-s", legacy }));
+      assertNull(table.readBackupSetInstance(legacy));
+      assertNull(table.getBackupHistory().get(0).getMetadata());
+
+      // Older Java callers may retain the original table list after a set edit or deletion.
+      try (Connection client = ConnectionFactory.createConnection(metadataEnabled);
+        BackupAdmin api = new BackupAdminImpl(client)) {
+        table.addToBackupSet(name, new String[] { table2.getNameAsString() });
+        for (String staleName : new String[] { name, "deleted-before-submit" }) {
+          String stale = api.backupTables(new BackupRequest.Builder()
+            .withBackupType(BackupType.FULL).withTargetRootDir(BACKUP_ROOT_DIR)
+            .withTableList(Collections.singletonList(table1)).withBackupSetName(staleName).build());
+          BackupInfo info = table.readBackupInfo(stale);
+          assertEquals(staleName, info.getMetadata().getBackupSetName());
+          assertFalse(
+            info.getMetadata().containsLabels(BackupRestoreConstants.BACKUP_SET_INSTANCE_ID_LABEL));
+        }
+        assertEquals(instance, table.readBackupSetInstance(name).getInstanceId());
+      }
     }
   }
 

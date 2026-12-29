@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
@@ -39,10 +40,12 @@ import org.apache.hadoop.hbase.backup.RestoreJob;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
 import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.RegionInfo;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
 import org.apache.hadoop.hbase.io.HFileLink;
 import org.apache.hadoop.hbase.io.hfile.HFile;
+import org.apache.hadoop.hbase.mob.MobUtils;
 import org.apache.hadoop.hbase.regionserver.StoreFileInfo;
 import org.apache.hadoop.hbase.snapshot.SnapshotDescriptionUtils;
 import org.apache.hadoop.hbase.snapshot.SnapshotManifest;
@@ -57,6 +60,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.shaded.protobuf.generated.SnapshotProtos.SnapshotDescription;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.SnapshotProtos.SnapshotRegionManifest;
 
 /**
  * A collection for methods used by multiple classes to restore HBase tables.
@@ -347,7 +351,8 @@ public class RestoreTool {
             + ", will only create table");
         }
         tableDescriptor = TableDescriptorBuilder.copy(newTableName, tableDescriptor);
-        checkAndCreateTable(conn, newTableName, null, tableDescriptor, truncateIfExists);
+        checkAndCreateTable(conn, tableName, newTableName, null, tableDescriptor, truncateIfExists,
+          isKeepOriginalSplits);
         return;
       } else {
         throw new IllegalStateException(
@@ -368,7 +373,8 @@ public class RestoreTool {
 
       // should only try to create the table with all region informations, so we could pre-split
       // the regions in fine grain
-      checkAndCreateTable(conn, newTableName, regionPathList, tableDescriptor, truncateIfExists);
+      checkAndCreateTable(conn, tableName, newTableName, regionPathList, tableDescriptor,
+        truncateIfExists, isKeepOriginalSplits);
       configureForRestoreJob(isKeepOriginalSplits);
       RestoreJob restoreService = BackupRestoreFactory.getRestoreJob(conf);
       Path[] paths = new Path[regionPathList.size()];
@@ -482,18 +488,52 @@ public class RestoreTool {
   }
 
   /**
+   * Read actual split keys, including boundaries of empty regions, from the full snapshot. HFile
+   * row ranges cannot recover boundaries whose keys have no cells.
+   */
+  byte[][] getSnapshotBoundaryKeys(TableName tableName) throws IOException {
+    Path tableInfoPath = getTableInfoPath(tableName);
+    SnapshotDescription desc = SnapshotDescriptionUtils.readSnapshotInfo(fs, tableInfoPath);
+    SnapshotManifest manifest = SnapshotManifest.open(conf, fs, tableInfoPath, desc);
+    List<SnapshotRegionManifest> regions = manifest.getRegionManifests();
+    if (regions == null || regions.isEmpty()) {
+      throw new IOException("No snapshot regions found for " + tableName + " in " + tableInfoPath);
+    }
+    TreeSet<byte[]> splitKeys = new TreeSet<>(Bytes.BYTES_COMPARATOR);
+    for (SnapshotRegionManifest regionManifest : regions) {
+      RegionInfo region = ProtobufUtil.toRegionInfo(regionManifest.getRegionInfo());
+      if (!tableName.equals(region.getTable())) {
+        throw new IOException("Snapshot region belongs to another table: " + region);
+      }
+      if (
+        region.isSplitParent() || region.getReplicaId() != RegionInfo.DEFAULT_REPLICA_ID
+          || MobUtils.isMobRegionInfo(region)
+      ) {
+        continue;
+      }
+      if (region.getStartKey().length > 0) {
+        splitKeys.add(region.getStartKey());
+      }
+    }
+    return splitKeys.toArray(new byte[splitKeys.size()][]);
+  }
+
+  /**
    * Prepare the table for bulkload, most codes copied from {@code createTable} method in
    * {@code BulkLoadHFilesTool}.
-   * @param conn             connection
-   * @param targetTableName  target table name
-   * @param regionDirList    region directory list
-   * @param htd              table descriptor
-   * @param truncateIfExists truncates table if exists
+   * @param conn               connection
+   * @param sourceTableName    table name recorded in the full snapshot
+   * @param targetTableName    target table name
+   * @param regionDirList      region directory list
+   * @param htd                table descriptor
+   * @param truncateIfExists   truncates table if exists
+   * @param keepOriginalSplits use snapshot splits when creating a new table; overwrites preserve
+   *                           the existing target splits
    * @throws IOException exception
    */
-  private void checkAndCreateTable(Connection conn, TableName targetTableName,
-    ArrayList<Path> regionDirList, TableDescriptor htd, boolean truncateIfExists)
-    throws IOException {
+  private void checkAndCreateTable(Connection conn, TableName sourceTableName,
+    TableName targetTableName, ArrayList<Path> regionDirList, TableDescriptor htd,
+    boolean truncateIfExists, boolean keepOriginalSplits) throws IOException {
     try (Admin admin = conn.getAdmin()) {
       boolean createNew = false;
       if (admin.tableExists(targetTableName)) {
@@ -512,23 +552,22 @@ public class RestoreTool {
         LOG.info("Creating target table '" + targetTableName + "'");
         byte[][] keys = null;
         try {
-          if (regionDirList == null || regionDirList.size() == 0) {
-            admin.createTable(htd);
-          } else {
+          if (keepOriginalSplits) {
+            keys = getSnapshotBoundaryKeys(sourceTableName);
+          } else if (regionDirList != null && !regionDirList.isEmpty()) {
             keys = generateBoundaryKeys(regionDirList);
-            if (keys.length > 0) {
-              // create table using table descriptor and region boundaries
-              admin.createTable(htd, keys);
-            } else {
-              admin.createTable(htd);
-            }
+          }
+          if (keys != null && keys.length > 0) {
+            admin.createTable(htd, keys);
+          } else {
+            admin.createTable(htd);
           }
         } catch (NamespaceNotFoundException e) {
           LOG.warn("There was no namespace and the same will be created");
           String namespaceAsString = targetTableName.getNamespaceAsString();
           LOG.info("Creating target namespace '" + namespaceAsString + "'");
           admin.createNamespace(NamespaceDescriptor.create(namespaceAsString).build());
-          if (null == keys) {
+          if (keys == null || keys.length == 0) {
             admin.createTable(htd);
           } else {
             admin.createTable(htd, keys);

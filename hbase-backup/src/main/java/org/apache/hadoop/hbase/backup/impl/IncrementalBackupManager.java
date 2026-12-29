@@ -23,12 +23,14 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.PathFilter;
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.backup.master.LogRollMasterProcedureManager;
 import org.apache.hadoop.hbase.backup.util.BackupUtils;
 import org.apache.hadoop.hbase.client.Admin;
@@ -60,16 +62,11 @@ public class IncrementalBackupManager extends BackupManager {
    * @throws IOException exception
    */
   public Map<String, Long> getIncrBackupLogFileMap() throws IOException {
-    List<String> logList;
-    Map<String, Long> newTimestamps;
+    Map<TableName, Map<String, Long>> checkpoints = readLogTimestampMap();
     Map<String, Long> previousTimestampMins =
-      BackupUtils.getRSLogTimestampMins(readLogTimestampMap());
-
-    // get all new log files from .logs and .oldlogs after last TS and before new timestamp
-    if (previousTimestampMins.isEmpty()) {
-      throw new IOException("Cannot read any previous back up timestamps from backup system table. "
-        + "In order to create an incremental backup, at least one full backup is needed.");
-    }
+      previousTimestampMins(backupInfo.getTables(), checkpoints);
+    // Use the same checkpoints for WAL selection, replay and the incremental manifest.
+    backupInfo.setIncrTimestampMap(checkpoints);
 
     LOG.info("Execute roll log procedure for incremental backup ...");
     HashMap<String, String> props = new HashMap<>();
@@ -79,13 +76,70 @@ public class IncrementalBackupManager extends BackupManager {
       admin.execProcedure(LogRollMasterProcedureManager.ROLLLOG_PROCEDURE_SIGNATURE,
         LogRollMasterProcedureManager.ROLLLOG_PROCEDURE_NAME, props);
     }
-    newTimestamps = readRegionServerLastLogRollResult();
-
-    logList = getLogFilesForNewBackup(previousTimestampMins, newTimestamps, conf);
-    logList = excludeProcV2WALs(logList);
-    backupInfo.setIncrBackupFileList(logList);
+    Map<String, Long> newTimestamps = readRegionServerLastLogRollResult();
+    List<String> logList = getLogFilesForNewBackup(previousTimestampMins, newTimestamps, conf);
+    backupInfo.setIncrBackupFileList(excludeProcV2WALs(logList));
 
     return newTimestamps;
+  }
+
+  /**
+   * A timestamp for one table cannot bound another table's WALs on a server absent from its
+   * checkpoint. Such WALs may already have been cleaned before replay.
+   */
+  static Map<String, Long> previousTimestampMins(Set<TableName> tables,
+    Map<TableName, Map<String, Long>> checkpoints) throws IOException {
+    Map<TableName, Map<String, Long>> active = new HashMap<>();
+    for (TableName table : tables) {
+      Map<String, Long> checkpoint = checkpoints.get(table);
+      if (checkpoint == null || checkpoint.isEmpty()) {
+        throw new IOException("No WAL checkpoint for " + table + ", take a FULL backup first");
+      }
+      active.put(table, checkpoint);
+    }
+    Map<String, Long> minima = BackupUtils.getRSLogTimestampMins(active);
+    for (Map<String, Long> checkpoint : active.values()) {
+      if (!checkpoint.keySet().equals(minima.keySet())) {
+        throw new IOException(
+          "WAL checkpoints cover different RegionServers. Take a FULL backup of " + tables
+            + " together before retrying");
+      }
+    }
+    return minima;
+  }
+
+  /**
+   * Restricts the root-wide WAL list to a single set of table checkpoints. An active WAL from a new
+   * server has no lower bound. For an archived WAL from an unknown server use the earliest
+   * checkpoint, as in getLogFilesForNewBackup.
+   */
+  static List<String> logsAfterCheckpoint(List<String> logs, Map<String, Long> checkpoint)
+    throws IOException {
+    long earliest = Collections.min(checkpoint.values());
+    List<String> selected = new ArrayList<>();
+    for (String log : logs) {
+      Path path = new Path(log);
+      String host = BackupUtils.parseHostNameFromLogFile(path);
+      if (host == null) {
+        throw new IOException("Cannot determine the region server for WAL " + path);
+      }
+      Long last = checkpoint.get(host);
+      long timestamp = BackupUtils.getCreationTime(path);
+      if (
+        isAfterCheckpoint(timestamp, last, earliest, AbstractFSWALProvider.isArchivedLogFile(path))
+      ) {
+        selected.add(log);
+      }
+    }
+    return selected;
+  }
+
+  private static boolean isAfterCheckpoint(long timestamp, Long previous, long earliest,
+    boolean archived) {
+    if (previous != null) {
+      return timestamp > previous;
+    }
+    return !archived || timestamp >= earliest;
   }
 
   private List<String> excludeProcV2WALs(List<String> logList) {
@@ -213,14 +267,7 @@ public class IncrementalBackupManager extends BackupManager {
        * 1. The rs already left/crashed. Its logs were moved to .oldlogs. 2. The rs was added after
        * our last backup.
        */
-      if (oldTimeStamp == null) {
-        if (currentLogTS < prevBackupStartTs) {
-          // This log file is really old, its region server was before our last backup.
-          continue;
-        } else {
-          resultLogFiles.add(currentLogFile);
-        }
-      } else if (currentLogTS > oldTimeStamp) {
+      if (isAfterCheckpoint(currentLogTS, oldTimeStamp, prevBackupStartTs, true)) {
         resultLogFiles.add(currentLogFile);
       }
 

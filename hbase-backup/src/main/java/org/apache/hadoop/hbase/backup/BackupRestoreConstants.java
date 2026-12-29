@@ -37,6 +37,11 @@ public interface BackupRestoreConstants {
   String BACKUP_SYSTEM_TTL_KEY = "hbase.backup.system.ttl";
 
   int BACKUP_SYSTEM_TTL_DEFAULT = HConstants.FOREVER;
+  String BACKUP_METADATA_WRITE_ENABLED = "hbase.backup.metadata.write.enabled";
+  String BACKUP_SOURCE_CLUSTER_NAME = "hbase.backup.source.cluster.name";
+  String BACKUP_SET_INSTANCE_ID_LABEL = "backup_set_instance_id";
+  String SOURCE_CLUSTER_NAME_LABEL = "source_cluster_name";
+
   String BACKUP_ENABLE_KEY = "hbase.backup.enable";
   boolean BACKUP_ENABLE_DEFAULT = false;
 
@@ -49,6 +54,13 @@ public interface BackupRestoreConstants {
   /*
    * Drivers option list
    */
+  String OPTION_DESCRIPTION = "description";
+  String OPTION_DESCRIPTION_DESC = "Creation-time description of the backup";
+  String OPTION_LABEL = "label";
+  String OPTION_LABEL_DESC = "Creation-time label (key=value); repeat for multiple labels";
+  String OPTION_SHOW_METADATA = "show-metadata";
+  String OPTION_SHOW_METADATA_DESC = "Print creation-time metadata when available";
+
   String OPTION_OVERWRITE = "o";
   String OPTION_OVERWRITE_DESC = "Overwrite data if any of the restore target tables exists";
 

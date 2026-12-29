@@ -40,6 +40,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -49,6 +50,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.CompareOperator;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.NamespaceDescriptor;
 import org.apache.hadoop.hbase.NamespaceExistException;
@@ -60,6 +62,7 @@ import org.apache.hadoop.hbase.backup.BackupInfo;
 import org.apache.hadoop.hbase.backup.BackupInfo.BackupState;
 import org.apache.hadoop.hbase.backup.BackupRestoreConstants;
 import org.apache.hadoop.hbase.backup.BackupType;
+import org.apache.hadoop.hbase.backup.util.BackupSet;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.BufferedMutator;
 import org.apache.hadoop.hbase.client.ColumnFamilyDescriptor;
@@ -75,6 +78,9 @@ import org.apache.hadoop.hbase.client.SnapshotDescription;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.TableDescriptor;
 import org.apache.hadoop.hbase.client.TableDescriptorBuilder;
+import org.apache.hadoop.hbase.filter.FilterList;
+import org.apache.hadoop.hbase.filter.NullComparator;
+import org.apache.hadoop.hbase.filter.SingleColumnValueFilter;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.apache.hadoop.hbase.util.EnvironmentEdgeManager;
 import org.apache.yetus.audience.InterfaceAudience;
@@ -189,6 +195,10 @@ public final class BackupSystemTable implements Closeable {
   final static byte[] PATH_COL = Bytes.toBytes("path");
 
   private final static String SET_KEY_PREFIX = "backupset:";
+  private static final byte[] SET_MEMBERS = Bytes.toBytes("tables");
+  // Older clients read the first qualifier as the table list. "uuid" sorts after "tables".
+  private static final byte[] SET_UUID = Bytes.toBytes("uuid");
+  private static final int MAX_SET_REGISTRATION_ATTEMPTS = 3;
 
   // separator between BULK_LOAD_PREFIX and ordinals
   private final static String BLK_LD_DELIM = ":";
@@ -922,6 +932,76 @@ public final class BackupSystemTable implements Closeable {
   }
 
   /**
+   * Reads the UUID and tables from one row without assigning an identity.
+   * @return the registered set, or null for an absent or unregistered set
+   * @throws IOException if the row cannot be read or contains an invalid UUID
+   */
+  public BackupSet readBackupSetInstance(String name) throws IOException {
+    return loadBackupSetInstance(name, false);
+  }
+
+  /**
+   * Assigns a UUID once per set. Membership edits keep the UUID and deletion removes it.
+   * @return the registered set, or null if the set does not exist
+   * @throws IOException if the row is invalid or changes repeatedly during registration
+   */
+  public BackupSet ensureBackupSetInstance(String name) throws IOException {
+    return loadBackupSetInstance(name, true);
+  }
+
+  private BackupSet loadBackupSetInstance(String name, boolean register) throws IOException {
+    byte[] key = rowkey(SET_KEY_PREFIX, name);
+    Get get = new Get(key).addColumn(META_FAMILY, SET_MEMBERS).addColumn(META_FAMILY, SET_UUID);
+    try (Table table = connection.getTable(tableName)) {
+      for (int attempt = 0; attempt <= MAX_SET_REGISTRATION_ATTEMPTS; attempt++) {
+        Result row = table.get(get);
+        Cell members = row.getColumnLatestCell(META_FAMILY, SET_MEMBERS);
+        byte[] id = row.getValue(META_FAMILY, SET_UUID);
+        if (members == null || (id == null && !register)) {
+          return null;
+        }
+        if (id != null) {
+          List<TableName> tables = Arrays.stream(cellValueToBackupSet(members))
+            .map(TableName::valueOf).distinct().sorted().collect(Collectors.toList());
+          return new BackupSet(name, tables, decodeSetId(name, id));
+        }
+        if (attempt == MAX_SET_REGISTRATION_ATTEMPTS) {
+          break;
+        }
+        // A concurrent delete and recreate can hide a backdated Put even on a successful CAS.
+        // Always return the identity and tables read together from the resulting row.
+        registerSetIfUnchanged(table, key, members);
+      }
+      throw new IOException("Backup set changed repeatedly during registration: " + name);
+    }
+  }
+
+  private static String decodeSetId(String name, byte[] id) throws IOException {
+    String value = Bytes.toString(id);
+    try {
+      if (!UUID.fromString(value).toString().equals(value)) {
+        throw new IOException("Non-canonical backup set UUID for " + name);
+      }
+      return value;
+    } catch (IllegalArgumentException e) {
+      throw new IOException("Invalid backup set UUID for " + name, e);
+    }
+  }
+
+  private static void registerSetIfUnchanged(Table table, byte[] key, Cell members)
+    throws IOException {
+    SingleColumnValueFilter unchanged = new SingleColumnValueFilter(META_FAMILY, SET_MEMBERS,
+      CompareOperator.EQUAL, CellUtil.cloneValue(members));
+    unchanged.setFilterIfMissing(true);
+    SingleColumnValueFilter unregistered = new SingleColumnValueFilter(META_FAMILY, SET_UUID,
+      CompareOperator.EQUAL, new NullComparator());
+    // With finite TTL the UUID must never outlive the membership.
+    Put put = new Put(key).addColumn(META_FAMILY, SET_UUID, members.getTimestamp(),
+      Bytes.toBytes(UUID.randomUUID().toString()));
+    table.checkAndMutate(key, new FilterList(unchanged, unregistered)).thenPut(put);
+  }
+
+  /**
    * Add backup set (list of tables)
    * @param name      set name
    * @param newTables list of tables, comma-separated
@@ -1596,7 +1676,7 @@ public final class BackupSystemTable implements Closeable {
   private Put createPutForBackupSet(String name, String[] tables) {
     Put put = new Put(rowkey(SET_KEY_PREFIX, name));
     byte[] value = convertToByteArray(tables);
-    put.addColumn(BackupSystemTable.META_FAMILY, Bytes.toBytes("tables"), value);
+    put.addColumn(BackupSystemTable.META_FAMILY, SET_MEMBERS, value);
     return put;
   }
 

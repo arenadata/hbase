@@ -31,8 +31,17 @@ import org.apache.yetus.audience.InterfaceAudience;
 public class BackupSet {
   private final String name;
   private final List<TableName> tables;
+  private final String instanceId;
 
   public BackupSet(String name, List<TableName> tables) {
+    this(name, tables, null);
+  }
+
+  /**
+   * A named set with the identity stored alongside its tables.
+   */
+  public BackupSet(String name, List<TableName> tables, String instanceId) {
+    this.instanceId = instanceId;
     this.name = name;
     this.tables = tables;
   }
@@ -43,6 +52,13 @@ public class BackupSet {
 
   public List<TableName> getTables() {
     return tables;
+  }
+
+  /**
+   * Returns the native identity, or null when only a table list was requested.
+   */
+  public String getInstanceId() {
+    return instanceId;
   }
 
   @Override
